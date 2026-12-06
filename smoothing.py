@@ -19,10 +19,16 @@ import time
 
 
 class SmoothCursor:
-    def __init__(self, inner, rate_hz: float = 240.0, max_glide: float = 0.1):
+    # Só intervalos curtos (movimento contínuo) contam como "intervalo entre quadros".
+    # Antes, com a mão quase parada, as posições chegavam a cada 100-200 ms, a média
+    # inflava e o deslize ficava lento: ao acelerar, o cursor ficava para trás e
+    # depois "andava sozinho" até alcançar.
+    MAX_FRAME_GAP = 0.08
+
+    def __init__(self, inner, rate_hz: float = 240.0, max_glide: float = 0.05):
         self.inner = inner
         self.period = 1.0 / rate_hz
-        self.max_glide = max_glide          # nunca desliza por mais que isso (s)
+        self.max_glide = max_glide          # nunca desliza por mais que isso (s): atraso máximo
         self._lock = threading.Lock()
         self._cur: tuple[float, float] | None = None     # posição atual (float)
         self._start: tuple[float, float] | None = None
@@ -43,7 +49,7 @@ class SmoothCursor:
         with self._lock:
             if self._last_target_t is not None:
                 dt = now - self._last_target_t
-                if 0 < dt < 0.25:  # ignora pausas longas (mão parada/sumida)
+                if 0 < dt < self.MAX_FRAME_GAP:  # ignora pausas (mão parada/sumida)
                     self._interval = 0.7 * self._interval + 0.3 * dt
             self._last_target_t = now
             if self._cur is None:  # primeira posição: vai direto

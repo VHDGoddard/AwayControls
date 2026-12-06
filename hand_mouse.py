@@ -562,8 +562,8 @@ def parse_args(argv=None):
     p.add_argument("--lens-radius", type=int, default=200, help="raio da lupa em px (padrão 200)")
     p.add_argument("--lens-hotkey", default="<ctrl>+<alt>+l",
                    help="atalho global para ligar/desligar a lupa ('' desativa)")
-    p.add_argument("--no-smoothing", action="store_true",
-                   help="o cursor pula direto a cada quadro da câmera (sem deslizar)")
+    p.add_argument("--smooth", action="store_true",
+                   help="desliza o cursor entre os quadros da câmera (menos 'degraus', até 50 ms de atraso)")
     p.add_argument("--cursor-hz", type=float, default=240.0,
                    help="quantas vezes por segundo o cursor é atualizado ao deslizar (padrão 240)")
     p.add_argument("--center", choices=["primary", "desktop"], default="primary",
@@ -609,9 +609,9 @@ def main(argv=None):
     frame_h, frame_w = frame.shape[:2]
     cap = ThreadedCamera(cap)
 
-    # o controlador calcula 1 posição por quadro da câmera; o SmoothCursor desliza
-    # o cursor do sistema até ela a ~240 Hz (sem "degraus" quando a câmera é lenta)
-    out = mouse if args.no_smoothing else SmoothCursor(mouse, rate_hz=args.cursor_hz)
+    # o controlador calcula 1 posição por quadro da câmera. Com --smooth, o SmoothCursor
+    # desliza o cursor do sistema até ela a ~240 Hz. Padrão: direto (mais fiel à mão).
+    out = SmoothCursor(mouse, rate_hz=args.cursor_hz) if args.smooth else mouse
     ctrl = Controller(out, desktop, center, frame_w, ControllerConfig(
         reach=args.reach, scroll_speed=args.scroll_speed, scroll_invert=args.scroll_invert,
         scroll_inertia=not args.no_inertia))

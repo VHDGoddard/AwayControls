@@ -20,7 +20,7 @@ Funciona com vários monitores e tem um cursor próprio, em círculo e animado.
 
 ## Instalação
 
-Use **Python 3.11 ou 3.12** (no Windows, o 3.10 deixa o cursor menos suave; veja "Cursor suave").
+Use **Python 3.11 ou 3.12** (as versões com mais suporte do MediaPipe).
 
 ```bash
 cd hand-mouse
@@ -146,15 +146,13 @@ segundo. O Menu Iniciar, a Pesquisa e os painéis rápidos ficam numa camada do 
 comum consegue ficar por cima. Sobre eles e sobre a barra de tarefas, a **setinha do sistema volta a
 aparecer** junto com o círculo, para você nunca ficar sem cursor.
 
-## Cursor suave
+## Cursor suave (opcional)
 
-A câmera entrega 15–30 quadros por segundo. Se o cursor só mudasse a cada quadro, ele andaria em
-"degraus" (micro-teleportes) num monitor de 60–144 Hz. Por isso o app calcula uma posição por quadro
-e uma thread separada **desliza** o cursor até ela a ~240 Hz, levando exatamente o tempo entre dois
-quadros. O movimento fica contínuo, com no máximo 1 quadro de atraso. Os cliques continuam saindo no
-ponto exato: antes de apertar, o cursor "encaixa" na posição final.
+Por padrão, o cursor vai direto para a posição calculada a cada quadro da câmera: é o modo mais fiel
+ao movimento da mão. Com `--smooth`, uma thread separada **desliza** o cursor entre um quadro e outro
+a ~240 Hz, para tirar os "degraus" quando a câmera é lenta, com no máximo 50 ms de atraso. Os cliques
+continuam saindo no ponto exato.
 
-- `--no-smoothing` volta ao comportamento antigo (o cursor pula a cada quadro).
 - `--cursor-hz 144` muda a frequência do deslize.
 - No Windows, o Python **3.11+** é necessário para pausas curtas precisas; no 3.10 o deslize fica
   limitado a ~64 Hz.

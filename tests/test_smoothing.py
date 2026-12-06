@@ -98,3 +98,30 @@ def test_idle_cursor_sends_nothing():
     time.sleep(0.2)
     assert len(inner.moves()) == n
     sc.close()
+
+
+def test_does_not_lag_behind_after_hand_was_almost_still():
+    """Bug relatado: com a mão quase parada, as posições chegam espaçadas e o
+    deslize ficava lento; ao acelerar, o cursor ficava para trás e depois
+    "andava sozinho". O atraso tem que continuar pequeno."""
+    inner = Inner()
+    sc = SmoothCursor(inner, rate_hz=240)
+    x = 100
+    for _ in range(6):                 # mão quase parada: 1 posição nova a cada 150 ms
+        x += 1
+        sc.move(x, 300)
+        time.sleep(0.15)
+    lags = []
+    for _ in range(15):                # movimento rápido a 30 fps, 20 px por quadro
+        target_before = x
+        x += 20
+        lags.append(target_before - inner.moves()[-1][0])  # quanto falta do alvo anterior
+        sc.move(x, 300)
+        time.sleep(1 / 30)
+    t_stop = time.monotonic()
+    while inner.moves()[-1][0] != x and time.monotonic() - t_stop < 1:
+        time.sleep(0.002)
+    settle = time.monotonic() - t_stop
+    sc.close()
+    assert max(lags[3:]) <= 8, lags    # chega (quase) no alvo antes do próximo quadro
+    assert settle <= 0.06, settle      # parou a mão: o cursor para logo, não "anda sozinho"
