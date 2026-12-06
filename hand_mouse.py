@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from collections import deque
 import queue
 import sys
 import textwrap
@@ -269,6 +270,7 @@ class ThreadedCamera:
         self.cap = cap
         self._cond = threading.Condition()
         self._frame, self._id, self._seen = None, 0, 0
+        self._stamps: deque[float] = deque(maxlen=60)
         self._running = True
         self._thread = threading.Thread(target=self._grab, name="camera", daemon=True)
         self._thread.start()
@@ -281,7 +283,17 @@ class ThreadedCamera:
                 continue
             with self._cond:
                 self._frame, self._id = frame, self._id + 1
+                self._stamps.append(time.monotonic())
                 self._cond.notify_all()
+
+    @property
+    def fps(self) -> float | None:
+        """Quadros por segundo que a CÂMERA entrega de verdade (com pouca luz,
+        muitas webcams caem para ~15 fps e a imagem borra)."""
+        s = list(self._stamps)
+        if len(s) < 20 or s[-1] - s[0] <= 0:
+            return None
+        return (len(s) - 1) / (s[-1] - s[0])
 
     def read(self, timeout: float = 1.0):
         with self._cond:
@@ -299,7 +311,7 @@ class ThreadedCamera:
 # -------------------------------------------------------------------- preview
 def draw_preview(frame, landmarks_px, pose, ctrl: Controller, feats, paused, debug, fps,
                  classifier_name="", calib_lines=None, thresholds=None, arm=None, arm_side=None,
-                 timings=None, intent_mode=""):
+                 timings=None, intent_mode="", camera_fps=None):
     h, w = frame.shape[:2]
     if arm is not None and arm.shoulder is not None:  # braço: verde = liberado, vermelho = travado
         color = (0, 200, 0) if arm.ok else (0, 0, 230)
@@ -324,7 +336,10 @@ def draw_preview(frame, landmarks_px, pose, ctrl: Controller, feats, paused, deb
     else:
         state = "PAUSADO" if paused else ("ATIVO" if ctrl.state == ACTIVE else "aguardando gesto PRONTO")
         shown = POSE_NAMES.get(pose, "outro" if pose else "-")
-        lines = [f"{state} | gesto: {shown} | {fps:4.1f} fps | {classifier_name}"]
+        cam = f" (camera {camera_fps:.0f})" if camera_fps else ""
+        lines = [f"{state} | gesto: {shown} | {fps:4.1f} fps{cam} | {classifier_name}"]
+        if camera_fps is not None and camera_fps < 20:
+            lines.append(f"camera so entrega {camera_fps:.0f} fps: falta luz? (imagem borra e o cursor da saltos)")
     if arm is not None and arm_side:
         lines.append(f"intencao (braco {SIDE_NAMES[arm_side]}, {intent_mode}): {arm.reason}")
     if ctrl.pressed and not calib_lines:
@@ -349,6 +364,7 @@ def draw_preview(frame, landmarks_px, pose, ctrl: Controller, feats, paused, deb
                          f"(precisa <{GestureConfig.pinch_max_3d:.2f})")
     if debug and timings:
         lines.append("ms: " + "  ".join(f"{k}={v:.1f}" for k, v in timings.items()))
+    lines = [part for line in lines for part in (textwrap.wrap(line, 70) or [""])]  # não corta na borda
     footer = "q: sair  p: pausar  c: centro  d: debug  l: lupa  Ctrl+Alt+H: pausar"
     band = frame.copy()
     cv2.rectangle(band, (0, 0), (w, 10 + 22 * len(lines)), (0, 0, 0), -1)
@@ -448,6 +464,7 @@ class Tracker:
 
     def _loop(self) -> None:
         last_ts, fps, avg_dt, t_prev, n = -1, 0.0, 0.0, time.monotonic(), 0
+        flicker_rate, flick_n, flick_t = 0.0, 0, time.monotonic()
         timings: dict[str, float] = {}
         while not self.stop.is_set():
             t_wait = time.perf_counter()
@@ -527,6 +544,9 @@ class Tracker:
             new = {"camera": (t0 - t_wait) * 1000, "mao": (t1 - t0) * 1000,
                    "corpo": (t2 - t1) * 1000, "total": (t3 - t0) * 1000}
             timings = {k: 0.9 * timings.get(k, v) + 0.1 * v for k, v in new.items()}
+            if t - flick_t >= 1.0:  # quantas vezes por segundo o gesto "piscou" e o cursor seguiu
+                flicker_rate = (self.ctrl.flicker_frames - flick_n) / (t - flick_t)
+                flick_n, flick_t = self.ctrl.flicker_frames, t
 
             if not getattr(self.args, "no_preview", False):
                 frame = cv2.flip(raw, 1)
@@ -535,7 +555,8 @@ class Tracker:
                              self.classifier.name, calib.lines(t) if calib else None,
                              getattr(self.classifier, "thresholds", None),
                              status if gate.enabled else None, gate.cfg.side,
-                             {**timings, **self.ui_stats}, gate.mode)
+                             {**timings, **self.ui_stats, "gesto_piscou/s": flicker_rate}, gate.mode,
+                             getattr(self.cap, "fps", None))
                 with self._lock:
                     self._frame, self._frame_id = frame, self._frame_id + 1
 

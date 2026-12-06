@@ -56,6 +56,11 @@ class ControllerConfig:
     pause_timeout: float = 2.0    # s sem PRONTO/pinça para desativar
     lost_timeout: float = 1.0     # s sem ver a mão para desativar
     pose_grace: float = 0.15      # s de tolerância a falhas rápidas de detecção
+    # Ativo: se o gesto "piscar" (o borrão deixa a mão sem cara de PRONTO por alguns
+    # quadros), o cursor continua seguindo a mão por até isso. Mais que isso = você
+    # mudou de gesto de verdade (ex.: abriu a mão para "levantar o mouse").
+    flicker_grace: float = 0.2
+    flicker_max_step: float = 0.12  # na piscada, só segue movimentos plausíveis (fração da largura/quadro)
     # Fração da largura da câmera que a mão precisa percorrer para o cursor
     # atravessar a área de trabalho inteira (todos os monitores).
     # Menor = mais sensível.
@@ -143,6 +148,8 @@ class Controller:
         self.ref = (0.0, 0.0)
         self.history: deque[tuple[float, tuple[int, int]]] = deque(maxlen=64)
         self.pending: tuple[str, float, tuple[int, int]] | None = None  # pinça aguardando confirmação
+        self.flicker_frames = 0  # quadros em que o gesto "piscou" e o cursor seguiu mesmo assim (--debug)
+        self._last_palm: tuple[float, float] | None = None  # última palma usada para mover
         # rolagem
         self.scrolling = False
         self.scroll_axis: str | None = None      # "x", "y" ou None (ainda decidindo)
@@ -310,9 +317,14 @@ class Controller:
             idle_for = t - self.last_engaged_t
             if idle_for > cfg.pause_timeout:
                 self.deactivate()
-            elif idle_for > cfg.pose_grace:
+                return
+            plausible = (palm is not None and self._last_palm is not None
+                         and math.dist(palm, self._last_palm) <= cfg.flicker_max_step * self.frame_width)
+            if idle_for > cfg.flicker_grace or self.pressed or not plausible:
                 self.tracking = False  # "levantou o mouse": ao voltar, não pula
-            return
+                return
+            # piscada do gesto: continua seguindo a mão (sem parar nem "pular" depois)
+            self.flicker_frames += 1
 
         if t < self.freeze_until or palm is None:
             return
@@ -392,6 +404,7 @@ class Controller:
         self.mouse.scroll_content(vx * dt, vy * dt)
 
     def _move(self, t: float, palm: tuple[float, float]) -> None:
+        self._last_palm = palm
         if not self.tracking:
             self.anchor = (float(self.cursor[0]), float(self.cursor[1]))
             self.ref = palm

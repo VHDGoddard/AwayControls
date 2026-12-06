@@ -148,6 +148,18 @@ aparecer** junto com o círculo, para você nunca ficar sem cursor. Isso só é 
 de tarefas ou do Menu Iniciar; longe deles não custa nada. Para comparar desempenho, `--no-topmost`
 desliga esse ajuste.
 
+## Movimento rápido, borrão e fps da câmera
+
+- **Gesto "piscando":** num movimento rápido, o borrão pode deixar a mão sem cara de PRONTO por alguns
+  quadros (na janela, as linhas piscam de verde para cinza). O cursor continua seguindo a mão por até
+  0,2 s, sem parar e sem dar "saltos" depois. Se o gesto mudar de verdade (ex.: abrir a mão), ele para.
+- **fps da câmera:** o topo da janela mostra quantos quadros por segundo a câmera entrega de verdade.
+  Abaixo de 20, aparece um aviso: com pouca luz muitas webcams caem para ~15 fps e a imagem borra.
+  Mais luz de frente para você ajuda. `--fps 60` ajuda se a webcam suportar, e `--smooth` tira os
+  "degraus" do cursor.
+- No `--debug`, `gesto_piscou/s` mostra quantas vezes por segundo o gesto piscou e o cursor seguiu
+  mesmo assim.
+
 ## Cursor suave (opcional)
 
 Por padrão, o cursor vai direto para a posição calculada a cada quadro da câmera: é o modo mais fiel
