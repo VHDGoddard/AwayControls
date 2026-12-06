@@ -386,6 +386,7 @@ class Tracker:
         self._lock = threading.Lock()
         self._frame, self._frame_id = None, -1
         self._pose_px = None
+        self.ui_stats: dict = {}  # métricas da interface (preenchidas por ui.py), só para o --debug
 
     def latest(self):
         with self._lock:
@@ -533,7 +534,8 @@ class Tracker:
                 draw_preview(frame, lm_px, pose, self.ctrl, feats, self.paused, self.debug, fps,
                              self.classifier.name, calib.lines(t) if calib else None,
                              getattr(self.classifier, "thresholds", None),
-                             status if gate.enabled else None, gate.cfg.side, timings, gate.mode)
+                             status if gate.enabled else None, gate.cfg.side,
+                             {**timings, **self.ui_stats}, gate.mode)
                 with self._lock:
                     self._frame, self._frame_id = frame, self._frame_id + 1
 
@@ -566,6 +568,8 @@ def parse_args(argv=None):
                    help="desliza o cursor entre os quadros da câmera (menos 'degraus', até 50 ms de atraso)")
     p.add_argument("--cursor-hz", type=float, default=240.0,
                    help="quantas vezes por segundo o cursor é atualizado ao deslizar (padrão 240)")
+    p.add_argument("--no-topmost", action="store_true",
+                   help="não devolve o círculo/lupa para cima da barra de tarefas (para comparar desempenho)")
     p.add_argument("--center", choices=["primary", "desktop"], default="primary",
                    help="onde o cursor aparece ao ativar: centro do monitor principal "
                         "ou centro de todos os monitores juntos")
@@ -668,6 +672,8 @@ def main(argv=None):
     with vision.HandLandmarker.create_from_options(hand_opts) as landmarker:
         tracker = Tracker(args, cap, landmarker, classifier, ctrl, calib, (frame_w, frame_h),
                           pose_landmarker, IntentGate(IntentConfig(side=side), intent_clf, frame_w))
+        import ui as _ui
+        tracker.ui_stats = _ui.UI_STATS
         hotkeys = {k: fn for k, fn in ((args.hotkey, tracker.toggle_request.set),
                                        (args.lens_hotkey, ctrl.toggle_lens)) if k}
         if hotkeys:
@@ -689,7 +695,7 @@ def main(argv=None):
                     # posição real: o Qt pergunta ao sistema; no dry-run o mouse não se mexe
                     get_pos=mouse.position if args.dry_run else None,
                     hide_system_cursor=not args.keep_system_cursor and not args.dry_run,
-                    lens_radius=args.lens_radius, lens_zoom=args.zoom)
+                    lens_radius=args.lens_radius, lens_zoom=args.zoom, keep_on_top=not args.no_topmost)
         except KeyboardInterrupt:
             pass
         finally:

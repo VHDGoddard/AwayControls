@@ -27,6 +27,9 @@ from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QImage, QPainter, Q
                            QPolygonF, QRadialGradient)
 from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
+# Métricas da interface, mostradas no --debug (atualizações/s do círculo e custo).
+UI_STATS: dict[str, float] = {}
+
 ACCENT = {"left": QColor(64, 156, 255), "right": QColor(255, 146, 64), "scroll": QColor(176, 112, 255)}
 
 
@@ -226,24 +229,35 @@ class CursorOverlay(QWidget):
         self.last_tick = time.monotonic()
         self.now = self.last_tick
         self.timer = QTimer(self)
-        self.timer.setTimerType(Qt.PreciseTimer)  # o cursor anda a 240 Hz: o círculo acompanha a ~125 Hz
         self.timer.timeout.connect(self.tick)
-        self.timer.start(8)
+        self.timer.start(15)
         self._excluded = False
         self.shell_probe = shell_probe if shell_probe is not None else shell_window_under_cursor
         self.over_shell = False
         self._shell_checked = 0.0
+        # janelas a devolver para o topo quando a barra de tarefas passar na frente
+        self.topmost_group: list[QWidget] = []
+        self._last_raise = 0.0
+        self._last_icon = None
 
     def _sync_system_cursor(self, now: float, force: bool = False) -> None:
-        """Setinha do sistema: escondida, exceto sobre a barra de tarefas / Menu Iniciar."""
-        if not self.hider or not self.hider.enabled:
-            return
+        """Perto da barra de tarefas / Menu Iniciar: mostra a setinha do sistema e
+        devolve o topo às sobreposições. Longe deles não faz nada caro.
+
+        (Antes, as janelas eram recolocadas no topo 20x/s O TEMPO TODO; no Windows
+        isso faz o compositor reprocessar as sobreposições e deixava tudo travado.)
+        """
         if force or now - self._shell_checked >= self.SHELL_CHECK_EVERY:
             self._shell_checked = now
             try:
                 self.over_shell = bool(self.shell_probe())
             except Exception:
                 self.over_shell = False
+        if self.over_shell and self.topmost_group and (force or now - self._last_raise >= 0.1):
+            self._last_raise = now
+            raise_to_top(self.topmost_group)
+        if not self.hider or not self.hider.enabled:
+            return
         if self.over_shell:
             self.hider.restore()
         else:
@@ -256,8 +270,15 @@ class CursorOverlay(QWidget):
 
     # -------------------------------------------------------------- estado
     def tick(self) -> None:
+        t_start = time.perf_counter()
         now = time.monotonic()
         dt, self.last_tick, self.now = now - self.last_tick, now, now
+        if 0 < dt < 0.5:
+            UI_STATS["ui_hz"] = 0.9 * UI_STATS.get("ui_hz", 1 / dt) + 0.1 / dt
+        self._tick(now, dt)
+        UI_STATS["ui_ms"] = 0.9 * UI_STATS.get("ui_ms", 0.0) + 0.1 * (time.perf_counter() - t_start) * 1000
+
+    def _tick(self, now: float, dt: float) -> None:
         st = self.get_state()
 
         if st.active and (not self.shown or self.vanish_t is not None):
@@ -285,7 +306,9 @@ class CursorOverlay(QWidget):
             self.ripples.append((now, self.press_color))
         self.last_pressed = holding
         target = 1.0 if holding else 0.0
-        self.press_amt += (target - self.press_amt) * (1 - math.exp(-dt * 22))
+        pressing = abs(target - self.press_amt) > 0.002
+        self.press_amt = (self.press_amt + (target - self.press_amt) * (1 - math.exp(-dt * 22))
+                          if pressing else target)
         if st.scrolling:
             self.icon = {"x": "scroll_x", "y": "scroll_y"}.get(st.scroll_axis or "", "grab")
         else:
@@ -294,7 +317,13 @@ class CursorOverlay(QWidget):
         if self.vanish_t is None:
             self._sync_system_cursor(now)
         self._place()
-        self.update()
+        # Só redesenha quando o DESENHO muda (animação, clique, ícone). Para só
+        # acompanhar o cursor basta mover a janela: redesenhar a cada tick custava caro.
+        animating = (self.appear_t is not None and now - self.appear_t < self.APPEAR + 0.4) \
+            or self.vanish_t is not None or self.ripples or pressing
+        if animating or self.icon != self._last_icon:
+            self._last_icon = self.icon
+            self.update()
 
     def _cursor_pos(self) -> QPoint:
         """Posição do cursor em coordenadas LÓGICAS do Qt.
@@ -334,6 +363,11 @@ class CursorOverlay(QWidget):
         return r, alpha
 
     def paintEvent(self, _event) -> None:
+        t_start = time.perf_counter()
+        self._paint()
+        UI_STATS["pintura_ms"] = 0.9 * UI_STATS.get("pintura_ms", 0.0) + 0.1 * (time.perf_counter() - t_start) * 1000
+
+    def _paint(self) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         r, alpha = self._radius_alpha()
@@ -465,9 +499,8 @@ class LensWindow(QWidget):
         self.now = time.monotonic()
         self.excluded = False
         self.timer = QTimer(self)
-        self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(8)
+        self.timer.start(16)
 
     def showEvent(self, event) -> None:
         if not self.excluded:
@@ -656,7 +689,8 @@ class PreviewWindow(QWidget):
 
 def run_gui(app: QApplication, tracker, preview: bool, overlay: bool,
             get_state: Callable[[], CursorState], get_pos: Callable[[], tuple] | None,
-            hide_system_cursor: bool, lens_radius: int = 200, lens_zoom: float = 2.5) -> None:
+            hide_system_cursor: bool, lens_radius: int = 200, lens_zoom: float = 2.5,
+            keep_on_top: bool = True) -> None:
     """Roda o loop da interface na thread principal até o app fechar."""
     hider = SystemCursorHider(hide_system_cursor and overlay)
     windows = []
@@ -665,10 +699,9 @@ def run_gui(app: QApplication, tracker, preview: bool, overlay: bool,
                               on_open=(lambda: cursor.raise_() if cursor.isVisible() else None) if cursor else None))
     if cursor:
         windows.append(cursor)
-    overlays = list(windows)  # lente primeiro, cursor por último (fica por cima)
-    keeper = QTimer()  # barra de tarefas tenta passar na frente: devolve o topo às sobreposições
-    keeper.timeout.connect(lambda: raise_to_top(overlays))
-    keeper.start(50)
+    if cursor and keep_on_top:
+        # lente primeiro, cursor por último (fica por cima); só usado perto da barra de tarefas
+        cursor.topmost_group = list(windows)
     if preview:
         win = PreviewWindow(tracker, app.quit)
         win.show()

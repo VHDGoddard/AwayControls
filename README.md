@@ -144,7 +144,9 @@ normalmente, que ela volta. Para nunca esconder, use `--keep-system-cursor`.
 passa na frente de tudo. Por isso o app devolve o topo ao cursor-círculo e à lupa várias vezes por
 segundo. O Menu Iniciar, a Pesquisa e os painéis rápidos ficam numa camada do Windows onde nenhum app
 comum consegue ficar por cima. Sobre eles e sobre a barra de tarefas, a **setinha do sistema volta a
-aparecer** junto com o círculo, para você nunca ficar sem cursor.
+aparecer** junto com o círculo, para você nunca ficar sem cursor. Isso só é feito com o cursor perto da barra
+de tarefas ou do Menu Iniciar; longe deles não custa nada. Para comparar desempenho, `--no-topmost`
+desliga esse ajuste.
 
 ## Cursor suave (opcional)
 

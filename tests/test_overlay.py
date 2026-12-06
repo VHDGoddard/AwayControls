@@ -49,3 +49,54 @@ def test_follows_real_cursor_via_qt(app):
         ov.tick()
         assert ov.pos() == p - QPoint(ov.CX, ov.CY)
     ov.close()
+
+
+def test_moving_does_not_repaint_after_animation(app):
+    # só acompanhar o cursor = mover a janela; redesenhar a cada tick custava caro
+    pos = [(500, 400)]
+    ov = _overlay(lambda: pos[0])
+    ov.tick()
+    ov.appear_t -= 5.0                 # animação de entrada já terminou
+    ov.tick()
+    calls = []
+    ov.update = lambda *a: calls.append(1)
+    for i in range(20):
+        pos[0] = (500 + i * 7, 400 + i * 3)
+        ov.tick()
+    assert calls == []
+    assert ov.pos() == QPoint(500 + 19 * 7 - ov.CX, 400 + 19 * 3 - ov.CY)
+    ov.close()
+
+
+def test_repaints_when_drawing_changes(app):
+    state = ui.CursorState(active=True)
+    ov = ui.CursorOverlay(lambda: state, lambda: (300, 300), shell_probe=lambda: False)
+    ov.timer.stop()
+    ov.tick()
+    ov.appear_t -= 5.0
+    ov.tick()
+    calls = []
+    ov.update = lambda *a: calls.append(1)
+    state.pressed = "left"             # clique: tem animação
+    ov.tick()
+    assert calls
+    ov.close()
+
+
+def test_raises_to_top_only_near_taskbar(app, monkeypatch):
+    raised = []
+    monkeypatch.setattr(ui, "raise_to_top", lambda ws: raised.append(len(ws)))
+    over = [False]
+    ov = ui.CursorOverlay(lambda: ui.CursorState(active=True), lambda: (100, 100),
+                          shell_probe=lambda: over[0])
+    ov.timer.stop()
+    ov.topmost_group = [ov]
+    for _ in range(30):                # longe da barra: nenhuma chamada cara
+        ov._shell_checked = 0.0
+        ov.tick()
+    assert raised == []
+    over[0] = True                     # cursor sobre a barra de tarefas
+    ov._shell_checked = 0.0
+    ov.tick()
+    assert raised
+    ov.close()
