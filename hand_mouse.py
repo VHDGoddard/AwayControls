@@ -1,0 +1,699 @@
+"""Hand Mouse: controle o mouse à distância com a mão, pela webcam.
+
+  Para ATIVAR, a mão precisa estar em postura de controle (estendida para a tela);
+  depois de ativo, o braço fica livre. Mão em repouso (colo, bolso, apoiada) desativa.
+  Gesto PRONTO (joinha com dedos curvados, polegar perto
+  do indicador SEM encostar) segurado ~0,5 s           -> ativa; o cursor-círculo aparece no centro
+  Mantendo o gesto PRONTO, mova a mão                  -> move o cursor (todos os monitores)
+  Polegar encosta no indicador                         -> clique esquerdo (segurar = arrastar)
+  Polegar encosta no dedo médio                        -> clique direito
+  Punho fechado + mover a mão                          -> agarra e arrasta a página (rolar)
+  "V" (sinal de paz) segurado ~0,4 s                   -> liga/desliga a lupa
+  Abrir a mão ou deixá-la em repouso                   -> cursor para; logo depois desativa
+
+Primeira vez? Rode com --calibrate para o app aprender os seus gestos e a sua postura de controle.
+
+Teclas na janela da câmera:  q/Esc = sair   p = pausar   c = recentralizar   d = debug   l = lupa
+Atalhos globais (qualquer janela em foco): Ctrl+Alt+H = pausar/retomar   Ctrl+Alt+L = lupa
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import queue
+import sys
+import textwrap
+import threading
+import time
+import urllib.request
+
+import cv2
+import mediapipe as mp
+import numpy as np
+from mediapipe.tasks.python import BaseOptions, vision
+
+from calibration import (CALIBRATION_PATH, GESTURE_STEPS, INTENT_STEPS, STEPS, CalibrationRun, describe,
+                         describe_intent, load_calibration, load_intent, save_calibration)
+from controller import ACTIVE, Controller, ControllerConfig, Rect
+from gestures import (FIST, LENS, PINCH_LEFT, PINCH_RIGHT, READY, CalibratedClassifier, GestureClassifier, GestureConfig,
+                      compute_features)
+from intent import SIDE_NAMES, IntentClassifier, IntentConfig, IntentGate, intent_features
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODELS = {
+    "hand": ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+             "hand_landmarker/float16/latest/hand_landmarker.task",
+             os.path.join(HERE, "hand_landmarker.task"), "mão (~8 MB)"),
+    "pose": ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+             "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
+             os.path.join(HERE, "pose_landmarker_lite.task"), "corpo (~6 MB)"),
+}
+
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (0, 17), (17, 18), (18, 19), (19, 20),
+]
+POSE_COLORS = {READY: (0, 200, 0), PINCH_LEFT: (0, 140, 255), PINCH_RIGHT: (255, 80, 200),
+               FIST: (255, 110, 170), LENS: (0, 220, 255)}
+POSE_NAMES = {READY: "PRONTO", PINCH_LEFT: "CLIQUE ESQ", PINCH_RIGHT: "CLIQUE DIR", FIST: "PUNHO (rolar)",
+              LENS: "V (lupa)"}
+
+
+# ------------------------------------------------------------------ monitores
+def enable_windows_dpi_awareness() -> None:
+    """Sem isso, no Windows com escala (125%, 150%...) as coordenadas ficam erradas.
+    (O Qt já faz isso ao iniciar; aqui é só garantia.)"""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # per-monitor v2
+    except Exception:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            pass
+
+
+def get_monitors() -> list[tuple[Rect, bool]]:
+    """Lista de (retângulo, é_primário) em coordenadas globais do cursor."""
+    if sys.platform == "darwin":
+        try:
+            import Quartz  # vem junto com o pynput no macOS
+            err, ids, n = Quartz.CGGetActiveDisplayList(16, None, None)
+            main = Quartz.CGMainDisplayID()
+            out = []
+            for did in ids[:n]:
+                b = Quartz.CGDisplayBounds(did)
+                x, y = int(b.origin.x), int(b.origin.y)
+                out.append((Rect(x, y, x + int(b.size.width), y + int(b.size.height)), did == main))
+            if out:
+                return out
+        except Exception as e:
+            print(f"[aviso] Quartz falhou ({e}); tentando screeninfo")
+    try:
+        from screeninfo import get_monitors as _gm
+        mons = _gm()
+        if mons:
+            out = [(Rect(m.x, m.y, m.x + m.width, m.y + m.height), bool(m.is_primary)) for m in mons]
+            if not any(p for _, p in out):
+                out[0] = (out[0][0], True)
+            return out
+    except Exception as e:
+        print(f"[aviso] screeninfo falhou ({e}); assumindo 1920x1080")
+    return [(Rect(0, 0, 1920, 1080), True)]
+
+
+# ---------------------------------------------------------------------- mouse
+class _ScrollSender:
+    """Converte "mover o conteúdo X pixels" em eventos de rolagem SUAVES do sistema.
+
+    Windows: a rodinha manda "degraus" de 120 unidades (~100 px). Aqui mandamos
+    frações de degrau direto pela API (SendInput): navegadores e a maioria dos
+    apps rolam suave. macOS: rolagem por pixel. Linux (X11): só degraus inteiros.
+    """
+
+    WIN_UNITS_PER_PX = 1.2   # 120 unidades = 1 degrau ~ 100 px de conteúdo
+    LINUX_PX_PER_STEP = 60.0
+
+    def __init__(self, fallback):
+        self.fallback = fallback  # pynput Controller (Linux)
+        self.acc_x = self.acc_y = 0.0
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class MOUSEINPUT(ctypes.Structure):
+                _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                            ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                            ("dwExtraInfo", ctypes.c_size_t)]
+
+            class INPUT(ctypes.Structure):
+                _fields_ = [("type", wintypes.DWORD), ("mi", MOUSEINPUT)]
+
+            self._ct, self._INPUT, self._MOUSEINPUT = ctypes, INPUT, MOUSEINPUT
+
+    def _win_wheel(self, amount: int, horizontal: bool) -> None:
+        ct = self._ct
+        flags = 0x01000 if horizontal else 0x0800  # MOUSEEVENTF_HWHEEL / MOUSEEVENTF_WHEEL
+        inp = self._INPUT(0, self._MOUSEINPUT(0, 0, amount & 0xFFFFFFFF, flags, 0, 0))
+        ct.windll.user32.SendInput(1, ct.byref(inp), ct.sizeof(inp))
+
+    def scroll(self, dx: float, dy: float) -> None:
+        """dx, dy: quanto o CONTEÚDO deve andar (px; y positivo = conteúdo desce)."""
+        if sys.platform == "win32":
+            # roda positiva = rolar pra cima (conteúdo desce); horizontal positiva = conteúdo vai pra esquerda
+            self.acc_y += dy * self.WIN_UNITS_PER_PX
+            self.acc_x += -dx * self.WIN_UNITS_PER_PX
+            for attr, horizontal in (("acc_y", False), ("acc_x", True)):
+                amount = int(getattr(self, attr))
+                if amount:
+                    self._win_wheel(amount, horizontal)
+                    setattr(self, attr, getattr(self, attr) - amount)
+        elif sys.platform == "darwin":
+            import Quartz
+            self.acc_y += dy
+            self.acc_x += dx
+            iy, ix = int(self.acc_y), int(self.acc_x)
+            if iy or ix:
+                ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitPixel, 2, iy, ix)
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+                self.acc_y -= iy
+                self.acc_x -= ix
+        else:
+            self.acc_y += dy / self.LINUX_PX_PER_STEP
+            self.acc_x += -dx / self.LINUX_PX_PER_STEP
+            iy, ix = int(self.acc_y), int(self.acc_x)
+            if iy or ix:
+                self.fallback.scroll(ix, iy)
+                self.acc_y -= iy
+                self.acc_x -= ix
+
+
+class PynputMouse:
+    def __init__(self):
+        from pynput.mouse import Button, Controller as MouseController
+        self._m = MouseController()
+        self._reader = MouseController()  # usado pela interface, em outra thread
+        self._buttons = {"left": Button.left, "right": Button.right}
+        self._scroll = _ScrollSender(self._m)
+
+    def scroll_content(self, dx: float, dy: float) -> None:
+        self._scroll.scroll(dx, dy)
+
+    def move(self, x: int, y: int) -> None:
+        self._m.position = (x, y)
+
+    def press(self, button: str) -> None:
+        self._m.press(self._buttons[button])
+
+    def release(self, button: str) -> None:
+        self._m.release(self._buttons[button])
+
+    def position(self) -> tuple[int, int]:
+        """Posição REAL do cursor (também acompanha o mouse físico)."""
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+            pt = wintypes.POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+            return pt.x, pt.y
+        x, y = self._reader.position
+        return int(x), int(y)
+
+
+class DryRunMouse:
+    """Só imprime; útil para testar os gestos sem mexer no mouse de verdade."""
+
+    def __init__(self):
+        self.pos = (0, 0)
+        self.scrolled = [0.0, 0.0]
+
+    def scroll_content(self, dx, dy):
+        self.scrolled[0] += dx
+        self.scrolled[1] += dy
+
+    def move(self, x, y):
+        self.pos = (x, y)
+
+    def press(self, button):
+        print(f"[dry-run] press {button}")
+
+    def release(self, button):
+        print(f"[dry-run] release {button}")
+
+    def position(self):
+        return self.pos
+
+
+# ----------------------------------------------------------------- mediapipe
+def ensure_model(kind: str) -> str:
+    url, path, desc = MODELS[kind]
+    if not os.path.exists(path):
+        print(f"Baixando modelo de {desc} para {path} ...")
+        try:
+            urllib.request.urlretrieve(url, path + ".part")
+            os.replace(path + ".part", path)
+        except Exception as e:
+            sys.exit(f"Não consegui baixar o modelo ({e}).\n"
+                     f"Baixe manualmente de:\n  {url}\ne salve como:\n  {path}")
+    return path
+
+
+def open_camera(index: int, width: int, height: int, fps: int = 30) -> cv2.VideoCapture:
+    backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+    cap = cv2.VideoCapture(index, backend)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(index)
+    if not cap.isOpened():
+        sys.exit(f"Não consegui abrir a câmera {index}. Tente --camera 1")
+    if fps > 30:  # muitas webcams só entregam 60 fps no formato MJPG
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    cap.set(cv2.CAP_PROP_FPS, fps)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # sempre o frame mais novo (menos atraso)
+    return cap
+
+
+class ThreadedCamera:
+    """Lê a câmera numa thread própria e entrega sempre o frame mais novo.
+
+    Sem isso, o loop espera a câmera e só depois processa (uma coisa de cada
+    vez): se o processamento passar de ~33 ms, o fps cai pela metade.
+    """
+
+    def __init__(self, cap):
+        self.cap = cap
+        self._cond = threading.Condition()
+        self._frame, self._id, self._seen = None, 0, 0
+        self._running = True
+        self._thread = threading.Thread(target=self._grab, name="camera", daemon=True)
+        self._thread.start()
+
+    def _grab(self) -> None:
+        while self._running:
+            ok, frame = self.cap.read()
+            if not ok:
+                time.sleep(0.01)
+                continue
+            with self._cond:
+                self._frame, self._id = frame, self._id + 1
+                self._cond.notify_all()
+
+    def read(self, timeout: float = 1.0):
+        with self._cond:
+            if not self._cond.wait_for(lambda: self._id != self._seen, timeout):
+                return False, None
+            self._seen = self._id
+            return True, self._frame
+
+    def release(self) -> None:
+        self._running = False
+        self._thread.join(timeout=2)
+        self.cap.release()
+
+
+# -------------------------------------------------------------------- preview
+def draw_preview(frame, landmarks_px, pose, ctrl: Controller, feats, paused, debug, fps,
+                 classifier_name="", calib_lines=None, thresholds=None, arm=None, arm_side=None,
+                 timings=None, intent_mode=""):
+    h, w = frame.shape[:2]
+    if arm is not None and arm.shoulder is not None:  # braço: verde = liberado, vermelho = travado
+        color = (0, 200, 0) if arm.ok else (0, 0, 230)
+        pts = [tuple(int(v) for v in p) for p in (arm.shoulder, arm.elbow, arm.wrist) if p is not None]
+        for a, b in zip(pts, pts[1:]):
+            cv2.line(frame, a, b, color, 4)
+        for p in pts:
+            cv2.circle(frame, p, 6, color, -1)
+    if landmarks_px is not None:
+        color = POSE_COLORS.get(pose, (180, 180, 180))
+        pts = landmarks_px.astype(int)
+        for a, b in HAND_CONNECTIONS:
+            cv2.line(frame, tuple(pts[a]), tuple(pts[b]), color, 2)
+        for p in pts:
+            cv2.circle(frame, tuple(p), 3, (255, 255, 255), -1)
+        if feats is not None:
+            cv2.circle(frame, tuple(int(v) for v in feats.palm_px), 7, (0, 255, 255), 2)
+
+    if calib_lines:
+        lines = [part for line in calib_lines for part in textwrap.wrap(line, 62)]
+        lines.append("mao: detectada" if feats else "mao: NAO detectada")
+    else:
+        state = "PAUSADO" if paused else ("ATIVO" if ctrl.state == ACTIVE else "aguardando gesto PRONTO")
+        shown = POSE_NAMES.get(pose, "outro" if pose else "-")
+        lines = [f"{state} | gesto: {shown} | {fps:4.1f} fps | {classifier_name}"]
+    if arm is not None and arm_side:
+        lines.append(f"intencao (braco {SIDE_NAMES[arm_side]}, {intent_mode}): {arm.reason}")
+    if ctrl.pressed and not calib_lines:
+        lines.append(f"botao {ctrl.pressed} pressionado" + (" (arrastando)" if ctrl.dragging else ""))
+    if (ctrl.scrolling or ctrl.coasting) and not calib_lines:
+        axis = {"x": "horizontal", "y": "vertical"}.get(ctrl.scroll_axis or "", "decidindo o eixo")
+        lines.append("deslizando (inercia)" if ctrl.coasting else f"rolando: {axis}")
+    if ctrl.lens_on and not calib_lines:
+        lines.append("lupa: LIGADA (faca o V de novo para desligar)")
+    if debug and feats is not None:
+        b = feats.bends
+        lines += [
+            "dobras: " + " ".join(f"{k[:3]}={v:.0f}" for k, v in b.items()) + f" media={feats.mean_bend:.0f}",
+            f"pontas-pulso={feats.tip_wrist:.2f}  "
+            f"polegar-base={feats.thumb_spread:.2f}",
+        ]
+        if thresholds:
+            pl, _, pr, _ = thresholds
+            lines.append(f"pinca indicador={feats.gap_index:.2f} (clica <{pl:.2f})  "
+                         f"medio={feats.gap_middle:.2f} (clica <{pr:.2f})")
+            lines.append(f"conferencia 3D: ind={feats.gap_index_3d:.2f} med={feats.gap_middle_3d:.2f} "
+                         f"(precisa <{GestureConfig.pinch_max_3d:.2f})")
+    if debug and timings:
+        lines.append("ms: " + "  ".join(f"{k}={v:.1f}" for k, v in timings.items()))
+    footer = "q: sair  p: pausar  c: centro  d: debug  l: lupa  Ctrl+Alt+H: pausar"
+    band = frame.copy()
+    cv2.rectangle(band, (0, 0), (w, 10 + 22 * len(lines)), (0, 0, 0), -1)
+    cv2.rectangle(band, (0, h - 26), (w, h), (0, 0, 0), -1)
+    cv2.addWeighted(band, 0.55, frame, 0.45, 0, dst=frame)
+    for i, text in enumerate(lines):
+        cv2.putText(frame, text, (8, 24 + i * 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.putText(frame, footer, (8, h - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
+
+
+# ---------------------------------------------------------------- rastreador
+class Tracker:
+    """Câmera + MediaPipe + controle do mouse, numa thread separada da interface.
+
+    Importante: no Windows, arrastar/minimizar/fechar uma janela pela barra de
+    título prende a thread da interface num loop do sistema até o botão do
+    mouse ser solto. Como quem solta o botão é o rastreamento, ele PRECISA
+    estar em outra thread; senão o app trava esperando ele mesmo.
+    """
+
+    def __init__(self, args, cap, landmarker, classifier, ctrl: Controller, calib, frame_size,
+                 pose_landmarker=None, intent_gate: IntentGate | None = None):
+        self.args, self.cap, self.landmarker = args, cap, landmarker
+        self.pose_landmarker = pose_landmarker
+        self.gate = intent_gate or IntentGate(IntentConfig(side=None), frame_width=frame_size[0])
+        self.classifier, self.ctrl, self.calib = classifier, ctrl, calib
+        self.frame_w, self.frame_h = frame_size
+        self.paused, self.debug = False, getattr(args, "debug", False)
+        self.pose_every = max(1, getattr(args, "pose_every", 2))
+        self.keys: queue.SimpleQueue = queue.SimpleQueue()
+        self.stop = threading.Event()
+        self.toggle_request = threading.Event()
+        self.error: Exception | None = None
+        self._lock = threading.Lock()
+        self._frame, self._frame_id = None, -1
+        self._pose_px = None
+
+    def latest(self):
+        with self._lock:
+            return self._frame, self._frame_id
+
+    def _set_paused(self, paused: bool) -> None:
+        self.paused = paused
+        print("Pausado" if paused else "Retomado")
+        if paused:
+            self.ctrl.deactivate()
+
+    def _handle_keys(self, t: float) -> None:
+        while True:
+            try:
+                key = self.keys.get_nowait()
+            except queue.Empty:
+                return
+            if self.calib:
+                self.calib.on_key(key, t)
+            if key == ord("p"):
+                self._set_paused(not self.paused)
+            elif key == ord("c"):
+                self.ctrl.recenter(t)
+            elif key == ord("d"):
+                self.debug = not self.debug
+            elif key == ord("l"):
+                self.ctrl.toggle_lens()
+
+    def run(self) -> None:
+        try:
+            self._loop()
+        except Exception as e:  # mostra o erro em vez de morrer em silêncio
+            import traceback
+            traceback.print_exc()
+            self.error = e
+        finally:
+            self.ctrl.deactivate()
+            self.stop.set()
+
+    def _finish_calibration(self, done: CalibrationRun) -> None:
+        save_calibration(done.gesture_samples, done.intent_samples)
+        print(f"Calibração salva em {CALIBRATION_PATH}")
+        if done.gesture_samples:
+            self.classifier = CalibratedClassifier(done.gesture_samples)
+            for line in describe(self.classifier):
+                print("  " + line)
+        if done.intent_samples:
+            try:
+                self.gate.classifier = IntentClassifier(done.intent_samples)
+                for line in describe_intent(self.gate.classifier):
+                    print("  " + line)
+            except ValueError as e:
+                print(f"[aviso] intenção não calibrada: {e}")
+        print("Pronto! Já pode usar: faça o gesto PRONTO para ativar.")
+
+    def _mirror(self, landmarks) -> np.ndarray:
+        """Pontos normalizados da imagem original -> pixels da imagem espelhada (preview)."""
+        return np.array([[(1.0 - p.x) * self.frame_w, p.y * self.frame_h] for p in landmarks])
+
+    def _loop(self) -> None:
+        last_ts, fps, avg_dt, t_prev, n = -1, 0.0, 0.0, time.monotonic(), 0
+        timings: dict[str, float] = {}
+        while not self.stop.is_set():
+            t_wait = time.perf_counter()
+            ok, raw = self.cap.read()
+            if not ok:
+                print("[aviso] falha ao ler a câmera")
+                time.sleep(0.05)
+                continue
+            t0 = time.perf_counter()
+            t = time.monotonic()
+            ts = max(int(t * 1000), last_ts + 1)
+            last_ts = ts
+            n += 1
+
+            # Detecta na imagem ORIGINAL (o modelo do corpo sabe o lado certo assim)
+            # e espelha só as coordenadas, para o preview e o movimento.
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(raw, cv2.COLOR_BGR2RGB))
+            result = self.landmarker.detect_for_video(image, ts)
+            t1 = time.perf_counter()
+            if self.pose_landmarker is not None and (n % self.pose_every == 0 or self._pose_px is None):
+                pres = self.pose_landmarker.detect_for_video(image, ts)
+                if pres.pose_landmarks:
+                    pl = pres.pose_landmarks[0]
+                    self._pose_px = np.c_[self._mirror(pl), [p.visibility for p in pl]]
+                else:
+                    self._pose_px = None
+            t2 = time.perf_counter()
+
+            hands = [(self._mirror(h), np.array([[p.x, p.y, p.z] for p in result.hand_world_landmarks[i]]))
+                     for i, h in enumerate(result.hand_landmarks)]
+            gate, intent_vec = self.gate, None
+            if self.calib:
+                # Calibrando: usa a mão do braço escolhido, em qualquer postura.
+                idx = gate.arm_hand(self._pose_px, [h[0] for h in hands]) if gate.enabled else None
+                if idx is not None:
+                    intent_vec = intent_features(self._pose_px, *hands[idx], gate.cfg.side, gate.cfg.min_visibility)
+                status = gate.calibration_status(self._pose_px, hands, idx, intent_vec is not None)
+                if idx is None and hands:
+                    idx = 0
+            else:
+                active = self.ctrl.state == ACTIVE and not self.paused
+                idx, status = gate.update(t, self._pose_px, hands, active)
+                if status.exit and self.ctrl.state == ACTIVE:
+                    self.ctrl.deactivate()
+                    print("Mão em repouso: modo mão desativado")
+                    idx = None
+
+            pose = feats = lm_px = None
+            if idx is not None:
+                lm_px, world = hands[idx]
+                feats = compute_features(world, lm_px)
+                pose = self.classifier.update(feats)
+            else:
+                self.classifier.reset()
+
+            self._handle_keys(t)
+
+            if self.calib:
+                self.calib.update(t, feats, intent_vec)
+                if self.calib.done:
+                    done, self.calib = self.calib, None  # a janela já vê como concluída
+                    self._finish_calibration(done)
+                pose = None  # não mexe no mouse enquanto calibra
+
+            if self.toggle_request.is_set():
+                self.toggle_request.clear()
+                self._set_paused(not self.paused)
+            if not self.paused:
+                self.ctrl.update(t, pose, feats.palm_px if feats else None)
+            t3 = time.perf_counter()
+
+            dt = t - t_prev
+            t_prev = t
+            if dt > 0:  # média do intervalo (média de 1/dt exagera quando os intervalos variam)
+                avg_dt = 0.9 * avg_dt + 0.1 * dt if avg_dt else dt
+                fps = 1.0 / avg_dt
+            new = {"camera": (t0 - t_wait) * 1000, "mao": (t1 - t0) * 1000,
+                   "corpo": (t2 - t1) * 1000, "total": (t3 - t0) * 1000}
+            timings = {k: 0.9 * timings.get(k, v) + 0.1 * v for k, v in new.items()}
+
+            if not getattr(self.args, "no_preview", False):
+                frame = cv2.flip(raw, 1)
+                calib = self.calib
+                draw_preview(frame, lm_px, pose, self.ctrl, feats, self.paused, self.debug, fps,
+                             self.classifier.name, calib.lines(t) if calib else None,
+                             getattr(self.classifier, "thresholds", None),
+                             status if gate.enabled else None, gate.cfg.side, timings, gate.mode)
+                with self._lock:
+                    self._frame, self._frame_id = frame, self._frame_id + 1
+
+
+# ----------------------------------------------------------------------- main
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--camera", type=int, default=0, help="índice da webcam (padrão 0)")
+    p.add_argument("--width", type=int, default=640)
+    p.add_argument("--height", type=int, default=480)
+    p.add_argument("--fps", type=int, default=30, help="fps pedido à webcam (60 se ela suportar)")
+    p.add_argument("--arm", choices=["right", "left", "off"], default="right",
+                   help="braço que controla: a mão dele precisa estar em postura de controle para "
+                        "ativar (padrão: right = direito; off = qualquer mão, sem checar postura)")
+    p.add_argument("--pose-every", type=int, default=2,
+                   help="roda o detector de corpo a cada N frames (padrão 2; 1 = todo frame)")
+    p.add_argument("--reach", type=float, default=ControllerConfig.reach,
+                   help="fração da largura da câmera que a mão percorre para cruzar todos os "
+                        "monitores (menor = mais sensível; padrão %(default)s)")
+    p.add_argument("--scroll-speed", type=float, default=ControllerConfig.scroll_speed,
+                   help="velocidade da rolagem com o punho (1.0 = acompanha a mão como o cursor)")
+    p.add_argument("--scroll-invert", action="store_true",
+                   help="inverte o sentido da rolagem (padrão: natural, como arrastar no celular)")
+    p.add_argument("--no-inertia", action="store_true", help="ao soltar o punho, a página para na hora")
+    p.add_argument("--zoom", type=float, default=2.5, help="aumento da lupa (padrão 2.5x)")
+    p.add_argument("--lens-radius", type=int, default=200, help="raio da lupa em px (padrão 200)")
+    p.add_argument("--lens-hotkey", default="<ctrl>+<alt>+l",
+                   help="atalho global para ligar/desligar a lupa ('' desativa)")
+    p.add_argument("--center", choices=["primary", "desktop"], default="primary",
+                   help="onde o cursor aparece ao ativar: centro do monitor principal "
+                        "ou centro de todos os monitores juntos")
+    p.add_argument("--no-preview", action="store_true", help="não mostra a janela da câmera")
+    p.add_argument("--no-overlay", action="store_true", help="não desenha o cursor-círculo")
+    p.add_argument("--keep-system-cursor", action="store_true",
+                   help="no Windows, não esconde a setinha do sistema enquanto o modo mão está ativo")
+    p.add_argument("--debug", action="store_true", help="mostra medidas e tempos na janela")
+    p.add_argument("--dry-run", action="store_true", help="não mexe no mouse de verdade")
+    p.add_argument("--calibrate", action="store_true",
+                   help="grava exemplos dos seus gestos (assistente na janela da câmera)")
+    p.add_argument("--calibrate-intent", action="store_true",
+                   help="grava só a postura de controle / repouso (mantém a calibração dos gestos)")
+    p.add_argument("--no-calibration", action="store_true",
+                   help="ignora o calibration.json e usa as regras padrão")
+    p.add_argument("--hotkey", default="<ctrl>+<alt>+h",
+                   help="atalho global para pausar/retomar (formato pynput; '' desativa)")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    from PySide6.QtWidgets import QApplication  # cria a interface primeiro: ela ajusta o DPI do processo
+    from ui import CursorState, run_gui
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    enable_windows_dpi_awareness()
+
+    monitors = get_monitors()
+    desktop = Rect(min(r.left for r, _ in monitors), min(r.top for r, _ in monitors),
+                   max(r.right for r, _ in monitors), max(r.bottom for r, _ in monitors))
+    primary = next(r for r, p in monitors if p)
+    center = primary.center if args.center == "primary" else desktop.center
+    print(f"Monitores: {[(r.left, r.top, r.width, r.bottom - r.top) for r, _ in monitors]}")
+    print(f"Área total: {desktop}  |  centro de ativação: {center}")
+
+    mouse = DryRunMouse() if args.dry_run else PynputMouse()
+    cap = open_camera(args.camera, args.width, args.height, args.fps)
+    ok, frame = cap.read()
+    if not ok:
+        sys.exit("A câmera abriu mas não retornou imagem.")
+    frame_h, frame_w = frame.shape[:2]
+    cap = ThreadedCamera(cap)
+
+    ctrl = Controller(mouse, desktop, center, frame_w, ControllerConfig(
+        reach=args.reach, scroll_speed=args.scroll_speed, scroll_invert=args.scroll_invert,
+        scroll_inertia=not args.no_inertia))
+    classifier = None if args.no_calibration else load_calibration()
+    if classifier is not None:
+        print(f"Usando calibração de {CALIBRATION_PATH}")
+        for line in describe(classifier):
+            print("  " + line)
+    else:
+        classifier = GestureClassifier()
+        if not args.calibrate:
+            print("Sem calibração: usando regras padrão. Para melhorar, rode com --calibrate")
+    side = None if args.arm == "off" else args.arm
+    intent_clf = None if args.no_calibration else load_intent()
+    calib = None
+    if args.calibrate or args.calibrate_intent:
+        if args.no_preview:
+            sys.exit("A calibração precisa da janela da câmera (tire o --no-preview).")
+        if args.calibrate_intent and not side:
+            sys.exit("--calibrate-intent precisa de um braço (--arm right ou --arm left).")
+        steps = INTENT_STEPS if args.calibrate_intent else (STEPS if side else GESTURE_STEPS)
+        calib = CalibrationRun(steps)
+    hand_opts = vision.HandLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=ensure_model("hand")),
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=2 if side else 1,  # 2: acha a mão do braço certo mesmo com a outra na imagem
+        min_hand_detection_confidence=0.6,
+        min_hand_presence_confidence=0.6,
+        min_tracking_confidence=0.5,
+    )
+    pose_landmarker = None
+    if side:
+        pose_landmarker = vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=ensure_model("pose")),
+            running_mode=vision.RunningMode.VIDEO,
+            num_poses=1,
+            min_pose_detection_confidence=0.5,
+            min_pose_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        ))
+        if intent_clf is not None:
+            print(f"Intenção (braço {SIDE_NAMES[side]}): usando a sua calibração")
+            for line in describe_intent(intent_clf):
+                print("  " + line)
+        else:
+            print(f"Intenção (braço {SIDE_NAMES[side]}): regra padrão (mão acima da cintura, não pendurada). "
+                  "Para aprender a sua postura: --calibrate-intent")
+
+    if calib:
+        print("Calibração: siga as instruções na janela da câmera.")
+    else:
+        print("Pronto! Levante o braço e faça o gesto PRONTO para a câmera. (q ou Ctrl+C para sair)")
+
+    with vision.HandLandmarker.create_from_options(hand_opts) as landmarker:
+        tracker = Tracker(args, cap, landmarker, classifier, ctrl, calib, (frame_w, frame_h),
+                          pose_landmarker, IntentGate(IntentConfig(side=side), intent_clf, frame_w))
+        hotkeys = {k: fn for k, fn in ((args.hotkey, tracker.toggle_request.set),
+                                       (args.lens_hotkey, ctrl.toggle_lens)) if k}
+        if hotkeys:
+            try:
+                from pynput import keyboard
+                keyboard.GlobalHotKeys(hotkeys).start()
+            except Exception as e:
+                print(f"[aviso] atalhos globais indisponíveis ({e})")
+
+        def cursor_state() -> CursorState:
+            return CursorState(ctrl.state == ACTIVE and not tracker.paused, ctrl.pressed, ctrl.dragging,
+                               ctrl.scrolling, ctrl.scroll_axis, ctrl.lens_on)
+
+        worker = threading.Thread(target=tracker.run, name="hand-tracker", daemon=True)
+        worker.start()
+        try:
+            run_gui(app, tracker, preview=not args.no_preview, overlay=not args.no_overlay,
+                    get_state=cursor_state,
+                    # posição real: o Qt pergunta ao sistema; no dry-run o mouse não se mexe
+                    get_pos=mouse.position if args.dry_run else None,
+                    hide_system_cursor=not args.keep_system_cursor and not args.dry_run,
+                    lens_radius=args.lens_radius, lens_zoom=args.zoom)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            tracker.stop.set()
+            worker.join(timeout=5)
+            ctrl.deactivate()  # garante que nenhum botão fique preso
+            cap.release()
+            if pose_landmarker is not None:
+                pose_landmarker.close()
+    if tracker.error:
+        sys.exit(f"Erro no rastreamento: {tracker.error}")
+
+
+if __name__ == "__main__":
+    main()
