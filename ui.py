@@ -226,8 +226,9 @@ class CursorOverlay(QWidget):
         self.last_tick = time.monotonic()
         self.now = self.last_tick
         self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.PreciseTimer)  # o cursor anda a 240 Hz: o círculo acompanha a ~125 Hz
         self.timer.timeout.connect(self.tick)
-        self.timer.start(15)
+        self.timer.start(8)
         self._excluded = False
         self.shell_probe = shell_probe if shell_probe is not None else shell_window_under_cursor
         self.over_shell = False
@@ -464,8 +465,9 @@ class LensWindow(QWidget):
         self.now = time.monotonic()
         self.excluded = False
         self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(16)
+        self.timer.start(8)
 
     def showEvent(self, event) -> None:
         if not self.excluded:

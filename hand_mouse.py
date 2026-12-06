@@ -37,6 +37,7 @@ from calibration import (CALIBRATION_PATH, GESTURE_STEPS, INTENT_STEPS, STEPS, C
 from controller import ACTIVE, Controller, ControllerConfig, Rect
 from gestures import (FIST, LENS, PINCH_LEFT, PINCH_RIGHT, READY, CalibratedClassifier, GestureClassifier, GestureConfig,
                       compute_features)
+from smoothing import SmoothCursor
 from intent import SIDE_NAMES, IntentClassifier, IntentConfig, IntentGate, intent_features
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -561,6 +562,10 @@ def parse_args(argv=None):
     p.add_argument("--lens-radius", type=int, default=200, help="raio da lupa em px (padrão 200)")
     p.add_argument("--lens-hotkey", default="<ctrl>+<alt>+l",
                    help="atalho global para ligar/desligar a lupa ('' desativa)")
+    p.add_argument("--no-smoothing", action="store_true",
+                   help="o cursor pula direto a cada quadro da câmera (sem deslizar)")
+    p.add_argument("--cursor-hz", type=float, default=240.0,
+                   help="quantas vezes por segundo o cursor é atualizado ao deslizar (padrão 240)")
     p.add_argument("--center", choices=["primary", "desktop"], default="primary",
                    help="onde o cursor aparece ao ativar: centro do monitor principal "
                         "ou centro de todos os monitores juntos")
@@ -604,7 +609,10 @@ def main(argv=None):
     frame_h, frame_w = frame.shape[:2]
     cap = ThreadedCamera(cap)
 
-    ctrl = Controller(mouse, desktop, center, frame_w, ControllerConfig(
+    # o controlador calcula 1 posição por quadro da câmera; o SmoothCursor desliza
+    # o cursor do sistema até ela a ~240 Hz (sem "degraus" quando a câmera é lenta)
+    out = mouse if args.no_smoothing else SmoothCursor(mouse, rate_hz=args.cursor_hz)
+    ctrl = Controller(out, desktop, center, frame_w, ControllerConfig(
         reach=args.reach, scroll_speed=args.scroll_speed, scroll_invert=args.scroll_invert,
         scroll_inertia=not args.no_inertia))
     classifier = None if args.no_calibration else load_calibration()
@@ -688,6 +696,8 @@ def main(argv=None):
             tracker.stop.set()
             worker.join(timeout=5)
             ctrl.deactivate()  # garante que nenhum botão fique preso
+            if out is not mouse:
+                out.close()
             cap.release()
             if pose_landmarker is not None:
                 pose_landmarker.close()
