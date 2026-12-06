@@ -48,8 +48,6 @@ python hand_mouse.py --arm left        # controla com o braço ESQUERDO (padrão
 python hand_mouse.py --fps 60          # se a sua webcam fizer 60 fps (menos atraso)
 python hand_mouse.py --scroll-speed 2  # rolagem mais rápida (1 = acompanha a mão como o cursor)
 python hand_mouse.py --scroll-invert   # inverte o sentido da rolagem
-python hand_mouse.py --no-horizontal-scroll  # o punho só rola na vertical
-python hand_mouse.py --exposure -6     # exposição curta: menos borrão (precisa de luz)
 python hand_mouse.py --no-inertia      # ao soltar o punho, a página para na hora
 python hand_mouse.py --zoom 3 --lens-radius 250  # lupa mais forte e maior
 python hand_mouse.py --no-overlay      # sem o cursor-círculo
@@ -99,10 +97,9 @@ Feche a mão (punho) com o modo ativo: você **agarra** o conteúdo que está em
 punho **arrasta** a página junto: mão pra baixo, conteúdo pra baixo (rolar pra cima); mão pra cima,
 conteúdo pra cima. Voltar a mão traz o conteúdo de volta, como segurar a página de verdade.
 
-- **Eixo travado, com prioridade para a vertical:** a vertical começa com 2–3 cm de movimento. A
-  horizontal só entra com um movimento lateral **claro** (uns 8 cm e pelo menos 2,5× mais para o lado
-  que para cima ou para baixo). Assim, o braço desviando um pouco para o lado não vira rolagem
-  horizontal. `--no-horizontal-scroll` desliga a horizontal de vez.
+- **Eixo travado:** os primeiros centímetros decidem se é rolagem vertical ou horizontal; depois disso
+  o tremor do outro eixo é ignorado. Para os dois eixos ao mesmo tempo, use
+  `scroll_axis_lock = False` em `ControllerConfig`.
 - **Inércia:** soltar com um puxão rápido faz a página continuar deslizando e frear, como no celular.
   Soltar devagar para na hora. `--no-inertia` desliga.
 - **Suave:** no Windows a rolagem é enviada em frações de "degrau" da rodinha, então navegadores e a
@@ -148,18 +145,6 @@ passa na frente de tudo. Por isso o app devolve o topo ao cursor-círculo e à l
 segundo. O Menu Iniciar, a Pesquisa e os painéis rápidos ficam numa camada do Windows onde nenhum app
 comum consegue ficar por cima. Sobre eles e sobre a barra de tarefas, a **setinha do sistema volta a
 aparecer** junto com o círculo, para você nunca ficar sem cursor.
-
-## Movimentos rápidos (borrão, mão "sumindo")
-
-- O cursor **não teleporta**: se a mão some por alguns quadros e volta em outro lugar, ou se o detector
-  erra a posição por um quadro, o cursor retoma de onde estava.
-- Se o borrão fizer o gesto "piscar" por um instante, o movimento continua.
-- **A causa mais comum de perder a mão é pouca luz.** A webcam aumenta a exposição e cai para ~15 fps,
-  e a imagem borra. A janela da câmera avisa quando ela entrega menos de 20 fps. O que ajuda, nesta ordem:
-  1. Mais luz no ambiente (de frente para você, não atrás).
-  2. `--fps 60`, se a sua webcam suportar.
-  3. `--exposure -6` (ou `-7`): exposição manual e curta, menos borrão. Precisa de luz boa. Nem
-     toda webcam aceita; o terminal mostra o valor que ela informa.
 
 ## Como funciona o movimento
 

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections import deque
 import queue
 import sys
 import textwrap
@@ -242,8 +241,7 @@ def ensure_model(kind: str) -> str:
     return path
 
 
-def open_camera(index: int, width: int, height: int, fps: int = 30,
-                exposure: float | None = None) -> cv2.VideoCapture:
+def open_camera(index: int, width: int, height: int, fps: int = 30) -> cv2.VideoCapture:
     backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
     cap = cv2.VideoCapture(index, backend)
     if not cap.isOpened():
@@ -256,13 +254,6 @@ def open_camera(index: int, width: int, height: int, fps: int = 30,
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_FPS, fps)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # sempre o frame mais novo (menos atraso)
-    if exposure is not None:
-        # Exposição manual e curta = menos borrão em movimento rápido (precisa de luz).
-        # No Windows a escala é log2 dos segundos: -6 = 1/64 s, -7 = 1/128 s...
-        # Nem toda webcam/driver aceita; o valor lido de volta é mostrado no terminal.
-        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0 if sys.platform == "win32" else 0.25)
-        cap.set(cv2.CAP_PROP_EXPOSURE, exposure)
-        print(f"Exposição pedida: {exposure} | câmera informa: {cap.get(cv2.CAP_PROP_EXPOSURE)}")
     return cap
 
 
@@ -277,7 +268,6 @@ class ThreadedCamera:
         self.cap = cap
         self._cond = threading.Condition()
         self._frame, self._id, self._seen = None, 0, 0
-        self._stamps: deque[float] = deque(maxlen=60)
         self._running = True
         self._thread = threading.Thread(target=self._grab, name="camera", daemon=True)
         self._thread.start()
@@ -290,17 +280,7 @@ class ThreadedCamera:
                 continue
             with self._cond:
                 self._frame, self._id = frame, self._id + 1
-                self._stamps.append(time.monotonic())
                 self._cond.notify_all()
-
-    @property
-    def fps(self) -> float | None:
-        """Quantos quadros por segundo a CÂMERA está entregando de verdade.
-        Muitas webcams caem para ~15 fps com pouca luz (e aí borram)."""
-        s = list(self._stamps)
-        if len(s) < 20 or s[-1] - s[0] <= 0:
-            return None
-        return (len(s) - 1) / (s[-1] - s[0])
 
     def read(self, timeout: float = 1.0):
         with self._cond:
@@ -318,7 +298,7 @@ class ThreadedCamera:
 # -------------------------------------------------------------------- preview
 def draw_preview(frame, landmarks_px, pose, ctrl: Controller, feats, paused, debug, fps,
                  classifier_name="", calib_lines=None, thresholds=None, arm=None, arm_side=None,
-                 timings=None, intent_mode="", camera_fps=None):
+                 timings=None, intent_mode=""):
     h, w = frame.shape[:2]
     if arm is not None and arm.shoulder is not None:  # braço: verde = liberado, vermelho = travado
         color = (0, 200, 0) if arm.ok else (0, 0, 230)
@@ -344,8 +324,6 @@ def draw_preview(frame, landmarks_px, pose, ctrl: Controller, feats, paused, deb
         state = "PAUSADO" if paused else ("ATIVO" if ctrl.state == ACTIVE else "aguardando gesto PRONTO")
         shown = POSE_NAMES.get(pose, "outro" if pose else "-")
         lines = [f"{state} | gesto: {shown} | {fps:4.1f} fps | {classifier_name}"]
-        if camera_fps is not None and camera_fps < 20:
-            lines.append(f"camera so entrega {camera_fps:.0f} fps: falta luz? (borra e perde a mao)")
     if arm is not None and arm_side:
         lines.append(f"intencao (braco {SIDE_NAMES[arm_side]}, {intent_mode}): {arm.reason}")
     if ctrl.pressed and not calib_lines:
@@ -554,8 +532,7 @@ class Tracker:
                 draw_preview(frame, lm_px, pose, self.ctrl, feats, self.paused, self.debug, fps,
                              self.classifier.name, calib.lines(t) if calib else None,
                              getattr(self.classifier, "thresholds", None),
-                             status if gate.enabled else None, gate.cfg.side, timings, gate.mode,
-                             getattr(self.cap, "fps", None))
+                             status if gate.enabled else None, gate.cfg.side, timings, gate.mode)
                 with self._lock:
                     self._frame, self._frame_id = frame, self._frame_id + 1
 
@@ -577,11 +554,6 @@ def parse_args(argv=None):
                         "monitores (menor = mais sensível; padrão %(default)s)")
     p.add_argument("--scroll-speed", type=float, default=ControllerConfig.scroll_speed,
                    help="velocidade da rolagem com o punho (1.0 = acompanha a mão como o cursor)")
-    p.add_argument("--no-horizontal-scroll", action="store_true",
-                   help="o punho só rola na vertical")
-    p.add_argument("--exposure", type=float, default=None,
-                   help="exposição manual da webcam (Windows: -6 = 1/64 s, -7 = 1/128 s). Menor = menos "
-                        "borrão em movimento rápido, mas precisa de mais luz. Padrão: automática")
     p.add_argument("--scroll-invert", action="store_true",
                    help="inverte o sentido da rolagem (padrão: natural, como arrastar no celular)")
     p.add_argument("--no-inertia", action="store_true", help="ao soltar o punho, a página para na hora")
@@ -625,17 +597,16 @@ def main(argv=None):
     print(f"Área total: {desktop}  |  centro de ativação: {center}")
 
     mouse = DryRunMouse() if args.dry_run else PynputMouse()
-    cap = open_camera(args.camera, args.width, args.height, args.fps, args.exposure)
+    cap = open_camera(args.camera, args.width, args.height, args.fps)
     ok, frame = cap.read()
     if not ok:
         sys.exit("A câmera abriu mas não retornou imagem.")
     frame_h, frame_w = frame.shape[:2]
-    print(f"Câmera: {frame_w}x{frame_h}, pedido {args.fps} fps (a janela avisa se ela entregar bem menos)")
     cap = ThreadedCamera(cap)
 
     ctrl = Controller(mouse, desktop, center, frame_w, ControllerConfig(
         reach=args.reach, scroll_speed=args.scroll_speed, scroll_invert=args.scroll_invert,
-        scroll_inertia=not args.no_inertia, scroll_horizontal=not args.no_horizontal_scroll))
+        scroll_inertia=not args.no_inertia))
     classifier = None if args.no_calibration else load_calibration()
     if classifier is not None:
         print(f"Usando calibração de {CALIBRATION_PATH}")
@@ -659,12 +630,9 @@ def main(argv=None):
         base_options=BaseOptions(model_asset_path=ensure_model("hand")),
         running_mode=vision.RunningMode.VIDEO,
         num_hands=2 if side else 1,  # 2: acha a mão do braço certo mesmo com a outra na imagem
-        # Mais tolerante: com borrão de movimento a confiança cai, e com limites
-        # altos o MediaPipe "solta" a mão no meio do gesto. Mãos indesejadas são
-        # barradas depois pela intenção (braço/postura).
-        min_hand_detection_confidence=0.5,
-        min_hand_presence_confidence=0.5,
-        min_tracking_confidence=0.3,
+        min_hand_detection_confidence=0.6,
+        min_hand_presence_confidence=0.6,
+        min_tracking_confidence=0.5,
     )
     pose_landmarker = None
     if side:
