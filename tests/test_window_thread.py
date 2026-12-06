@@ -122,3 +122,19 @@ def test_threaded_camera_always_returns_newest_frame():
     cam.release()
     assert ok and ok2
     assert newest - first > 5  # pulou os frames velhos em vez de entregar atrasado
+
+
+def test_threaded_camera_reports_real_fps():
+    class Slow:  # webcam entregando ~15 fps (pouca luz)
+        def read(self):
+            time.sleep(1 / 15)
+            return True, 0
+
+        def release(self):
+            pass
+
+    cam = hand_mouse.ThreadedCamera(Slow())
+    time.sleep(1.8)
+    fps = cam.fps
+    cam.release()
+    assert fps is not None and 12 < fps < 17

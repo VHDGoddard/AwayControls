@@ -55,7 +55,12 @@ class ControllerConfig:
     activate_hold: float = 0.5    # s segurando o gesto PRONTO para ativar
     pause_timeout: float = 2.0    # s sem PRONTO/pinça para desativar
     lost_timeout: float = 1.0     # s sem ver a mão para desativar
-    pose_grace: float = 0.15      # s de tolerância a falhas rápidas de detecção
+    # s de tolerância a falhas rápidas: num movimento rápido o borrão da câmera
+    # pode deixar a mão sem cara de gesto PRONTO por 1-2 quadros; o cursor continua.
+    pose_grace: float = 0.25
+    # Contra "teletransporte" do cursor:
+    reanchor_after_loss: float = 0.08  # s sem ver a mão: ao voltar, retoma de onde parou (sem saltar)
+    max_palm_jump: float = 0.15   # salto da palma entre 2 quadros (fração da largura): é erro, não movimento
     # Fração da largura da câmera que a mão precisa percorrer para o cursor
     # atravessar a área de trabalho inteira (todos os monitores).
     # Menor = mais sensível.
@@ -72,7 +77,12 @@ class ControllerConfig:
     scroll_speed: float = 1.0     # 1.0 = o conteúdo anda o mesmo que o cursor andaria
     scroll_invert: bool = False   # inverte o sentido (padrão: "natural", como no celular)
     scroll_axis_lock: bool = True  # trava no eixo dominante (vertical OU horizontal)
-    scroll_deadzone: float = 25.0  # px de conteúdo antes de começar a rolar (decide o eixo)
+    # Escolha do eixo (com prioridade para a VERTICAL, o caso mais comum). Medido no
+    # movimento da MÃO, em fração da largura da imagem (0.01 ~ 1 cm a 1,5 m da câmera).
+    scroll_deadzone: float = 0.012     # vertical: começa logo (~2-3 cm)
+    scroll_h_deadzone: float = 0.04    # horizontal: só com um movimento lateral claro (~8 cm)...
+    scroll_h_dominance: float = 2.5    # ...e pelo menos 2,5x mais lateral que vertical
+    scroll_horizontal: bool = True     # False: só rola na vertical
     scroll_inertia: bool = True   # ao soltar rápido, a página continua deslizando
     inertia_tau: float = 0.30     # s: quanto tempo a inércia leva para frear
     inertia_min_speed: float = 400.0  # px/s: abaixo disso, soltar não desliza
@@ -143,6 +153,7 @@ class Controller:
         self.ref = (0.0, 0.0)
         self.history: deque[tuple[float, tuple[int, int]]] = deque(maxlen=64)
         self.pending: tuple[str, float, tuple[int, int]] | None = None  # pinça aguardando confirmação
+        self._last_palm: tuple[float, float] | None = None
         # rolagem
         self.scrolling = False
         self.scroll_axis: str | None = None      # "x", "y" ou None (ainda decidindo)
@@ -231,6 +242,8 @@ class Controller:
         """pose: READY / PINCH_LEFT / PINCH_RIGHT / OTHER, ou None se não há mão."""
         cfg = self.cfg
         if pose is not None:
+            if t - self.last_hand_t > cfg.reanchor_after_loss:
+                self.tracking = False  # a mão sumiu e voltou: retoma de onde parou, sem saltar
             self.last_hand_t = t
 
         lens_pose = self._lens_gesture(t, pose)
@@ -310,9 +323,11 @@ class Controller:
             idle_for = t - self.last_engaged_t
             if idle_for > cfg.pause_timeout:
                 self.deactivate()
-            elif idle_for > cfg.pose_grace:
+                return
+            if idle_for > cfg.pose_grace:
                 self.tracking = False  # "levantou o mouse": ao voltar, não pula
-            return
+                return
+            # dentro da tolerância: o gesto só "piscou" (borrão); continua movendo
 
         if t < self.freeze_until or palm is None:
             return
@@ -344,13 +359,11 @@ class Controller:
         k = self.gain * cfg.scroll_speed * (-1 if cfg.scroll_invert else 1)
         total = ((px - self._scroll_start[0]) * k, (py - self._scroll_start[1]) * k)
         if self.scroll_axis is None:
-            if math.hypot(*total) < cfg.scroll_deadzone:
+            axis = self._pick_scroll_axis(px - self._scroll_start[0], py - self._scroll_start[1])
+            if axis is None:
                 return
-            # Decide o eixo e começa a partir daqui (sem "pulo" do tamanho da zona morta).
-            if cfg.scroll_axis_lock:
-                self.scroll_axis = "y" if abs(total[1]) >= abs(total[0]) else "x"
-            else:
-                self.scroll_axis = "xy"
+            # Começa a partir daqui (sem "pulo" do tamanho da zona morta).
+            self.scroll_axis = axis
             self._scroll_base = total
             self._scroll_sent = (0.0, 0.0)
         tx = total[0] - self._scroll_base[0] if "x" in self.scroll_axis else 0.0
@@ -364,6 +377,20 @@ class Controller:
             a = 0.35
             self.scroll_v = ((1 - a) * self.scroll_v[0] + a * dx / dt, (1 - a) * self.scroll_v[1] + a * dy / dt)
         self._scroll_t = t
+
+    def _pick_scroll_axis(self, hx: float, hy: float) -> str | None:
+        """Decide o eixo pelo movimento da mão (px da câmera). Vertical tem prioridade:
+        um braço desviando um pouco para o lado não vira rolagem horizontal."""
+        cfg = self.cfg
+        ax, ay, w = abs(hx), abs(hy), self.frame_width
+        if not cfg.scroll_axis_lock:
+            return "xy" if math.hypot(ax, ay) >= cfg.scroll_deadzone * w else None
+        if (cfg.scroll_horizontal and ax >= cfg.scroll_h_deadzone * w
+                and ax >= cfg.scroll_h_dominance * ay):
+            return "x"
+        if ay >= cfg.scroll_deadzone * w:
+            return "y"
+        return None
 
     def _end_scroll(self, t: float) -> None:
         cfg = self.cfg
@@ -392,6 +419,10 @@ class Controller:
         self.mouse.scroll_content(vx * dt, vy * dt)
 
     def _move(self, t: float, palm: tuple[float, float]) -> None:
+        if (self.tracking and self._last_palm is not None
+                and math.dist(palm, self._last_palm) > self.cfg.max_palm_jump * self.frame_width):
+            self.tracking = False  # salto impossível entre 2 quadros: erro do detector, não move
+        self._last_palm = palm
         if not self.tracking:
             self.anchor = (float(self.cursor[0]), float(self.cursor[1]))
             self.ref = palm
