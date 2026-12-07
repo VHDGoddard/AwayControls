@@ -294,7 +294,7 @@ class ThreadedCamera:
                 continue
             with self._cond:
                 self._frame, self._id = frame, self._id + 1
-                self._stamps.append(time.monotonic())
+                self._stamps.append(time.perf_counter())
                 self._cond.notify_all()
 
     @property
@@ -488,8 +488,8 @@ class Tracker:
         return np.array([[(1.0 - p.x) * self.frame_w, p.y * self.frame_h] for p in landmarks])
 
     def _loop(self) -> None:
-        last_ts, fps, avg_dt, t_prev, n = -1, 0.0, 0.0, time.monotonic(), 0
-        flicker_rate, flick_n, flick_t = 0.0, 0, time.monotonic()
+        last_ts, fps, avg_dt, t_prev, n = -1, 0.0, 0.0, time.perf_counter(), 0
+        flicker_rate, flick_n, flick_t = 0.0, 0, time.perf_counter()
         timings: dict[str, float] = {}
         while not self.stop.is_set():
             t_wait = time.perf_counter()
@@ -499,7 +499,7 @@ class Tracker:
                 time.sleep(0.05)
                 continue
             t0 = time.perf_counter()
-            t = time.monotonic()
+            t = time.perf_counter()
             ts = max(int(t * 1000), last_ts + 1)
             last_ts = ts
             n += 1
@@ -683,10 +683,10 @@ def self_test(args) -> int:
 
     def step(name, fn):
         nonlocal ok
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         try:
             info = fn()
-            print(f"  ok    {name} ({time.monotonic() - t0:.1f} s){': ' + str(info) if info else ''}")
+            print(f"  ok    {name} ({time.perf_counter() - t0:.1f} s){': ' + str(info) if info else ''}")
         except Exception as e:
             ok = False
             print(f"  FALHA {name}: {type(e).__name__}: {e}")

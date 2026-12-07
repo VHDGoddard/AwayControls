@@ -1,5 +1,8 @@
 """Cursor suave: desacopla a taxa do cursor da taxa da câmera.
 
+(Relógio: time.perf_counter. No Windows com Python <= 3.12 o time.monotonic só
+avança de ~15,6 em ~15,6 ms, o que estragava o deslize e o filtro de suavização.)
+
 A câmera entrega 15-30 quadros por segundo; se o cursor só mudasse a cada
 quadro, ele andaria em "degraus" (micro-teleportes) num monitor de 60-144 Hz.
 
@@ -45,7 +48,7 @@ class SmoothCursor:
 
     # ------------------------------------------------------ interface Mouse
     def move(self, x: int, y: int) -> None:
-        now = time.monotonic()
+        now = time.perf_counter()
         with self._lock:
             if self._last_target_t is not None:
                 dt = now - self._last_target_t
@@ -109,13 +112,13 @@ class SmoothCursor:
         self._send(*self._cur)
 
     def _run(self) -> None:
-        next_t = time.monotonic()
+        next_t = time.perf_counter()
         while self._running:
             with self._lock:
-                self._step(time.monotonic())
+                self._step(time.perf_counter())
             next_t += self.period
-            delay = next_t - time.monotonic()
+            delay = next_t - time.perf_counter()
             if delay > 0:
                 time.sleep(delay)
             else:
-                next_t = time.monotonic()  # atrasou: não tenta "compensar" em rajada
+                next_t = time.perf_counter()  # atrasou: não tenta "compensar" em rajada

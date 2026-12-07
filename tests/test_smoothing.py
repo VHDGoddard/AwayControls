@@ -118,10 +118,10 @@ def test_does_not_lag_behind_after_hand_was_almost_still():
         lags.append(target_before - inner.moves()[-1][0])  # quanto falta do alvo anterior
         sc.move(x, 300)
         time.sleep(1 / 30)
-    t_stop = time.monotonic()
-    while inner.moves()[-1][0] != x and time.monotonic() - t_stop < 1:
+    t_stop = time.perf_counter()
+    while inner.moves()[-1][0] != x and time.perf_counter() - t_stop < 1:
         time.sleep(0.002)
-    settle = time.monotonic() - t_stop
+    settle = time.perf_counter() - t_stop
     sc.close()
     assert max(lags[3:]) <= 8, lags    # chega (quase) no alvo antes do próximo quadro
     assert settle <= 0.06, settle      # parou a mão: o cursor para logo, não "anda sozinho"

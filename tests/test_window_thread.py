@@ -48,8 +48,8 @@ class ScriptedClassifier:
 
     def update(self, f):
         if self.t0 is None:
-            self.t0 = time.monotonic()
-        dt = time.monotonic() - self.t0
+            self.t0 = time.perf_counter()
+        dt = time.perf_counter() - self.t0
         return PINCH_LEFT if 0.8 < dt < 1.4 else READY
 
     def reset(self):
@@ -81,11 +81,11 @@ def test_dragging_own_window_does_not_freeze():
     worker = threading.Thread(target=tracker.run, daemon=True)
     worker.start()
 
-    start, deadlock = time.monotonic(), False
-    while time.monotonic() - start < 2.5:  # "thread da interface"
-        t = time.monotonic()
+    start, deadlock = time.perf_counter(), False
+    while time.perf_counter() - start < 2.5:  # "thread da interface"
+        t = time.perf_counter()
         while mouse.held.is_set():  # loop modal do Windows
-            if time.monotonic() - t > 5:
+            if time.perf_counter() - t > 5:
                 deadlock = True
                 break
             time.sleep(0.005)

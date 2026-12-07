@@ -189,7 +189,7 @@ class VoiceTyper:
 
     def _load(self) -> None:
         try:
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             add_nvidia_dll_dirs()
             gpu = cuda_available() if self._gpu_hint is None else self._gpu_hint
             self._set_quality(resolve_quality(self.cfg.quality, gpu))
@@ -207,7 +207,7 @@ class VoiceTyper:
                         self._set_quality("intermediario")
             if not gpu:
                 self._load_cpu()
-            self.log(f"[voz] pronto: '{self.quality}' na {self.where} ({time.monotonic() - t0:.1f} s). "
+            self.log(f"[voz] pronto: '{self.quality}' na {self.where} ({time.perf_counter() - t0:.1f} s). "
                      "Segure o 🤙 e fale.")
             if not self._recording:
                 self.state, self.message = READY_, f"pronta ({self.quality}, {self.where})"
@@ -258,7 +258,7 @@ class VoiceTyper:
             self._model_ready.wait()
             if self.model is None:
                 continue
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             try:
                 try:
                     text = self.transcribe(audio)
@@ -276,7 +276,7 @@ class VoiceTyper:
                 self.state, self.message = ERROR, f"erro na transcrição: {e}"
                 self.log(f"[voz] {self.message}")
                 continue
-            secs = time.monotonic() - t0
+            secs = time.perf_counter() - t0
             if text:
                 self.last_text = text
                 self.typing = True

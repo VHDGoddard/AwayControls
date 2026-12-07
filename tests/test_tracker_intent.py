@@ -99,15 +99,15 @@ class Mouse:
 def _run(tracker, seconds, scene=None, script=()):
     worker = threading.Thread(target=tracker.run, daemon=True)
     worker.start()
-    start = time.monotonic()
+    start = time.perf_counter()
     states = []
     for at, arm in script:
-        while time.monotonic() - start < at:
-            states.append((round(time.monotonic() - start, 2), tracker.ctrl.state))
+        while time.perf_counter() - start < at:
+            states.append((round(time.perf_counter() - start, 2), tracker.ctrl.state))
             time.sleep(0.02)
         scene.set(arm)
-    while time.monotonic() - start < seconds:
-        states.append((round(time.monotonic() - start, 2), tracker.ctrl.state))
+    while time.perf_counter() - start < seconds:
+        states.append((round(time.perf_counter() - start, 2), tracker.ctrl.state))
         time.sleep(0.02)
     tracker.stop.set()
     worker.join(timeout=5)
@@ -124,8 +124,8 @@ def _tracker(scene, calib=None, classifier=None):
 
 
 def _wait_for(pred, timeout=5.0):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
+    end = time.perf_counter() + timeout
+    while time.perf_counter() < end:
         if pred():
             return True
         time.sleep(0.01)
@@ -144,11 +144,11 @@ def test_enter_strict_continue_loose_exit_on_rest():
         time.sleep(0.6)
         assert tracker.ctrl.state == ACTIVE, "desativou com o braço numa posição de uso"
         scene.set(((203, 55), (240, 230), (230, 320)))  # mão no colo
-        t_lap = time.monotonic()
+        t_lap = time.perf_counter()
         time.sleep(0.5)
         assert tracker.ctrl.state == ACTIVE, "desativou antes de 1 s em repouso"
         assert _wait_for(lambda: tracker.ctrl.state == IDLE, 5.0), "não desativou com a mão no colo"
-        assert time.monotonic() - t_lap >= 0.9
+        assert time.perf_counter() - t_lap >= 0.9
     finally:
         tracker.stop.set()
         worker.join(timeout=5)

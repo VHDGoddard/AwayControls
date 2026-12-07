@@ -228,7 +228,7 @@ class CursorOverlay(QWidget):
         self.icon = "pointer"
         self.ripples: list[tuple[float, QColor]] = []
         self.last_pressed: str | None = None
-        self.last_tick = time.monotonic()
+        self.last_tick = time.perf_counter()
         self.now = self.last_tick
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -274,7 +274,7 @@ class CursorOverlay(QWidget):
     # -------------------------------------------------------------- estado
     def tick(self) -> None:
         t_start = time.perf_counter()
-        now = time.monotonic()
+        now = time.perf_counter()
         dt, self.last_tick, self.now = now - self.last_tick, now, now
         if 0 < dt < 0.5:
             UI_STATS["ui_hz"] = 0.9 * UI_STATS.get("ui_hz", 1 / dt) + 0.1 / dt
@@ -528,7 +528,7 @@ class LensWindow(QWidget):
         self.open_t: float | None = None
         self.close_t: float | None = None
         self.pix: QPixmap | None = None
-        self.now = time.monotonic()
+        self.now = time.perf_counter()
         self.excluded = False
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -560,7 +560,7 @@ class LensWindow(QWidget):
         return r, alpha
 
     def tick(self) -> None:
-        self.now = now = time.monotonic()
+        self.now = now = time.perf_counter()
         want = self.get_state().lens
         if want and (not self.shown or self.close_t is not None):
             if not self.shown:
