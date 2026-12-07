@@ -8,6 +8,7 @@ Fluxo:
          -- pinça polegar+indicador: botão esquerdo (segurar = arrastar)
          -- pinça polegar+médio: botão direito
          -- punho fechado: "agarra" a página; mover a mão arrasta o conteúdo (rolagem)
+  Qualquer estado: 🤙 segurado = grava a voz; ao soltar, transcreve e digita
   Qualquer estado: "V" segurado por `lens_hold` s liga/desliga a lupa (ela continua
   ligada mesmo se o modo mão desativar, para ler com a mão abaixada)
          -- outro gesto: cursor fica parado (como levantar o mouse da mesa)
@@ -20,7 +21,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Protocol
 
-from gestures import FIST, LENS, PINCH_LEFT, PINCH_RIGHT, READY
+from gestures import FIST, LENS, PHONE, PINCH_LEFT, PINCH_RIGHT, READY
 
 IDLE, ACTIVE = "IDLE", "ACTIVE"
 LEFT, RIGHT = "left", "right"
@@ -87,6 +88,10 @@ class ControllerConfig:
     inertia_min_speed: float = 400.0  # px/s: abaixo disso, soltar não desliza
     # --- lupa ("V") ---
     lens_hold: float = 0.4        # s segurando o "V" para ligar/desligar
+    # --- voz (🤙) ---
+    voice_hold: float = 0.25      # s segurando o 🤙 para começar a gravar
+    voice_release: float = 0.35   # s sem o 🤙 para parar (tolera piscadas no meio da frase)
+    voice_lost: float = 0.8       # s sem ver a mão, gravando pelo gesto, para parar
     # Filtro One Euro (suavização): min_cutoff menor = mais estável parado;
     # beta maior = menos atraso em movimentos rápidos.
     min_cutoff: float = 0.8
@@ -170,6 +175,13 @@ class Controller:
         self.lens_on = False
         self._lens_since: float | None = None
         self._lens_latched = False   # já alternou neste "V": precisa soltar para alternar de novo
+        # voz: quem grava/transcreve é outro módulo; aqui só decidimos quando começar/parar
+        self.on_voice_start = lambda: None
+        self.on_voice_stop = lambda: None
+        self.voice_recording = False
+        self._voice_manual = False    # ligado pelo atalho (não para ao soltar o gesto)
+        self._phone_since: float | None = None
+        self._phone_last = -1e9
 
     # ---------------------------------------------------------------- helpers
     @property
@@ -215,6 +227,45 @@ class Controller:
         self.c_since = None
         self.tracking = False
 
+    def toggle_voice(self) -> None:
+        """Atalho de teclado: começa/para a gravação sem o gesto."""
+        if self.voice_recording:
+            self._stop_voice()
+        else:
+            self._voice_manual = True
+            self._start_voice()
+
+    def _start_voice(self) -> None:
+        if not self.voice_recording:
+            self.voice_recording = True
+            self.on_voice_start()
+
+    def _stop_voice(self) -> None:
+        if self.voice_recording:
+            self.voice_recording, self._voice_manual = False, False
+            self.on_voice_stop()
+
+    def _voice_gesture(self, t: float, pose: str | None) -> bool:
+        """Trata o 🤙. Retorna True se a mão está no ditado (e nada mais deve acontecer)."""
+        cfg = self.cfg
+        if pose == PHONE:
+            self._phone_last = t
+            if self._phone_since is None:
+                self._phone_since = t
+            if not self.voice_recording and t - self._phone_since >= cfg.voice_hold:
+                self._start_voice()
+            return True
+        if self.voice_recording and not self._voice_manual:
+            gone = t - self._phone_last
+            if gone > (cfg.voice_lost if pose is None else cfg.voice_release):
+                self._phone_since = None
+                self._stop_voice()
+                return False
+            return True  # piscada no meio da frase: continua gravando, cursor parado
+        if pose is not None:
+            self._phone_since = None
+        return False
+
     def toggle_lens(self) -> None:
         self.lens_on = not self.lens_on
 
@@ -244,10 +295,11 @@ class Controller:
         if pose is not None:
             self.last_hand_t = t
 
-        lens_pose = self._lens_gesture(t, pose)
+        voice_pose = self._voice_gesture(t, pose)
+        lens_pose = not voice_pose and self._lens_gesture(t, pose)
 
         if self.state == IDLE:
-            if lens_pose:
+            if lens_pose or voice_pose:
                 self.c_since = None
                 return
             if pose == READY:
@@ -268,7 +320,7 @@ class Controller:
                 self.deactivate()
             return
 
-        if lens_pose:  # "V": cursor parado, solta o que estiver segurando
+        if lens_pose or voice_pose:  # "V" ou 🤙: cursor parado, solta o que estiver segurando
             if self.scrolling:
                 self._end_scroll(t)
             self.pending = None

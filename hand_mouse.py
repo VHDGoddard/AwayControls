@@ -9,12 +9,13 @@
   Polegar encosta no dedo médio                        -> clique direito
   Punho fechado + mover a mão                          -> agarra e arrasta a página (rolar)
   "V" (sinal de paz) segurado ~0,4 s                   -> liga/desliga a lupa
+  Telefone (polegar + mindinho) segurado               -> grava a voz; ao soltar, digita o texto
   Abrir a mão ou deixá-la em repouso                   -> cursor para; logo depois desativa
 
 Primeira vez? Rode com --calibrate para o app aprender os seus gestos e a sua postura de controle.
 
-Teclas na janela da câmera:  q/Esc = sair   p = pausar   c = recentralizar   d = debug   l = lupa
-Atalhos globais (qualquer janela em foco): Ctrl+Alt+H = pausar/retomar   Ctrl+Alt+L = lupa
+Teclas na janela da câmera:  q/Esc = sair  p = pausar  c = recentralizar  d = debug  l = lupa  v = voz
+Atalhos globais (qualquer janela em foco): Ctrl+Alt+H = pausar   Ctrl+Alt+L = lupa   Ctrl+Alt+V = voz
 """
 from __future__ import annotations
 
@@ -36,7 +37,7 @@ from mediapipe.tasks.python import BaseOptions, vision
 from calibration import (CALIBRATION_PATH, GESTURE_STEPS, INTENT_STEPS, STEPS, CalibrationRun, describe,
                          describe_intent, load_calibration, load_intent, save_calibration)
 from controller import ACTIVE, Controller, ControllerConfig, Rect
-from gestures import (FIST, LENS, PINCH_LEFT, PINCH_RIGHT, READY, CalibratedClassifier, GestureClassifier, GestureConfig,
+from gestures import (FIST, LENS, PHONE, PINCH_LEFT, PINCH_RIGHT, READY, CalibratedClassifier, GestureClassifier, GestureConfig,
                       compute_features)
 from smoothing import SmoothCursor
 from intent import SIDE_NAMES, IntentClassifier, IntentConfig, IntentGate, intent_features
@@ -57,9 +58,9 @@ HAND_CONNECTIONS = [
     (13, 17), (0, 17), (17, 18), (18, 19), (19, 20),
 ]
 POSE_COLORS = {READY: (0, 200, 0), PINCH_LEFT: (0, 140, 255), PINCH_RIGHT: (255, 80, 200),
-               FIST: (255, 110, 170), LENS: (0, 220, 255)}
+               FIST: (255, 110, 170), LENS: (0, 220, 255), PHONE: (60, 60, 255)}
 POSE_NAMES = {READY: "PRONTO", PINCH_LEFT: "CLIQUE ESQ", PINCH_RIGHT: "CLIQUE DIR", FIST: "PUNHO (rolar)",
-              LENS: "V (lupa)"}
+              LENS: "V (lupa)", PHONE: "TELEFONE (voz)"}
 
 
 # ------------------------------------------------------------------ monitores
@@ -311,7 +312,7 @@ class ThreadedCamera:
 # -------------------------------------------------------------------- preview
 def draw_preview(frame, landmarks_px, pose, ctrl: Controller, feats, paused, debug, fps,
                  classifier_name="", calib_lines=None, thresholds=None, arm=None, arm_side=None,
-                 timings=None, intent_mode="", camera_fps=None):
+                 timings=None, intent_mode="", camera_fps=None, voice_msg=None):
     h, w = frame.shape[:2]
     if arm is not None and arm.shoulder is not None:  # braço: verde = liberado, vermelho = travado
         color = (0, 200, 0) if arm.ok else (0, 0, 230)
@@ -347,6 +348,8 @@ def draw_preview(frame, landmarks_px, pose, ctrl: Controller, feats, paused, deb
     if (ctrl.scrolling or ctrl.coasting) and not calib_lines:
         axis = {"x": "horizontal", "y": "vertical"}.get(ctrl.scroll_axis or "", "decidindo o eixo")
         lines.append("deslizando (inercia)" if ctrl.coasting else f"rolando: {axis}")
+    if voice_msg and not calib_lines:
+        lines.append(f"voz: {voice_msg}")
     if ctrl.lens_on and not calib_lines:
         lines.append("lupa: LIGADA (faca o V de novo para desligar)")
     if debug and feats is not None:
@@ -365,7 +368,7 @@ def draw_preview(frame, landmarks_px, pose, ctrl: Controller, feats, paused, deb
     if debug and timings:
         lines.append("ms: " + "  ".join(f"{k}={v:.1f}" for k, v in timings.items()))
     lines = [part for line in lines for part in (textwrap.wrap(line, 70) or [""])]  # não corta na borda
-    footer = "q: sair  p: pausar  c: centro  d: debug  l: lupa  Ctrl+Alt+H: pausar"
+    footer = "q: sair  p: pausar  c: centro  d: debug  l: lupa  v: voz  Ctrl+Alt+H: pausar"
     band = frame.copy()
     cv2.rectangle(band, (0, 0), (w, 10 + 22 * len(lines)), (0, 0, 0), -1)
     cv2.rectangle(band, (0, h - 26), (w, h), (0, 0, 0), -1)
@@ -403,6 +406,7 @@ class Tracker:
         self._frame, self._frame_id = None, -1
         self._pose_px = None
         self.ui_stats: dict = {}  # métricas da interface (preenchidas por ui.py), só para o --debug
+        self.voice = None         # VoiceTyper (ditado), se ligado
 
     def latest(self):
         with self._lock:
@@ -430,6 +434,8 @@ class Tracker:
                 self.debug = not self.debug
             elif key == ord("l"):
                 self.ctrl.toggle_lens()
+            elif key == ord("v") and self.voice is not None:
+                self.ctrl.toggle_voice()
 
     def run(self) -> None:
         try:
@@ -556,7 +562,8 @@ class Tracker:
                              getattr(self.classifier, "thresholds", None),
                              status if gate.enabled else None, gate.cfg.side,
                              {**timings, **self.ui_stats, "gesto_piscou/s": flicker_rate}, gate.mode,
-                             getattr(self.cap, "fps", None))
+                             getattr(self.cap, "fps", None),
+                             self.voice.message if self.voice is not None else None)
                 with self._lock:
                     self._frame, self._frame_id = frame, self._frame_id + 1
 
@@ -591,6 +598,14 @@ def parse_args(argv=None):
                    help="quantas vezes por segundo o cursor é atualizado ao deslizar (padrão 240)")
     p.add_argument("--no-topmost", action="store_true",
                    help="não devolve o círculo/lupa para cima da barra de tarefas (para comparar desempenho)")
+    p.add_argument("--voice", choices=["auto", "rapido", "intermediario", "bom", "off"], default="auto",
+                   help="ditado por voz com o gesto telefone (Whisper local). auto = 'bom' com placa "
+                        "NVIDIA, senão 'intermediario'. off desliga")
+    p.add_argument("--language", default="pt", help="idioma do ditado (pt, en, es...; auto = detectar)")
+    p.add_argument("--mic", default=None, help="microfone (número ou parte do nome; veja --list-mics)")
+    p.add_argument("--list-mics", action="store_true", help="lista os microfones e sai")
+    p.add_argument("--voice-hotkey", default="<ctrl>+<alt>+v",
+                   help="atalho global que liga/desliga a gravação ('' desativa)")
     p.add_argument("--center", choices=["primary", "desktop"], default="primary",
                    help="onde o cursor aparece ao ativar: centro do monitor principal "
                         "ou centro de todos os monitores juntos")
@@ -613,6 +628,10 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.list_mics:
+        from voice import list_microphones
+        print("Microfones (* = padrão):\n" + list_microphones())
+        return
     from PySide6.QtWidgets import QApplication  # cria a interface primeiro: ela ajusta o DPI do processo
     from ui import CursorState, run_gui
     app = QApplication.instance() or QApplication(sys.argv[:1])
@@ -640,6 +659,20 @@ def main(argv=None):
     ctrl = Controller(out, desktop, center, frame_w, ControllerConfig(
         reach=args.reach, scroll_speed=args.scroll_speed, scroll_invert=args.scroll_invert,
         scroll_inertia=not args.no_inertia))
+    voice = None
+    if args.voice != "off":
+        try:
+            from voice import MicRecorder, VoiceConfig, VoiceTyper
+            mic = int(args.mic) if args.mic is not None and args.mic.isdigit() else args.mic
+            typer = (lambda text: print(f"[dry-run] digitaria: {text!r}")) if args.dry_run else None
+            kwargs = {"typer": typer} if typer else {}
+            voice = VoiceTyper(VoiceConfig(quality=args.voice,
+                                           language=None if args.language == "auto" else args.language),
+                               recorder=MicRecorder(mic), **kwargs)
+            ctrl.on_voice_start, ctrl.on_voice_stop = voice.start, voice.stop
+        except ImportError as e:
+            print(f"[aviso] ditado por voz desligado: falta uma biblioteca ({e}). "
+                  "Rode: pip install -r requirements.txt")
     classifier = None if args.no_calibration else load_calibration()
     if classifier is not None:
         print(f"Usando calibração de {CALIBRATION_PATH}")
@@ -695,8 +728,10 @@ def main(argv=None):
                           pose_landmarker, IntentGate(IntentConfig(side=side), intent_clf, frame_w))
         import ui as _ui
         tracker.ui_stats = _ui.UI_STATS
+        tracker.voice = voice
         hotkeys = {k: fn for k, fn in ((args.hotkey, tracker.toggle_request.set),
-                                       (args.lens_hotkey, ctrl.toggle_lens)) if k}
+                                       (args.lens_hotkey, ctrl.toggle_lens),
+                                       (args.voice_hotkey if voice else "", ctrl.toggle_voice)) if k}
         if hotkeys:
             try:
                 from pynput import keyboard
@@ -705,8 +740,10 @@ def main(argv=None):
                 print(f"[aviso] atalhos globais indisponíveis ({e})")
 
         def cursor_state() -> CursorState:
+            vstate = voice.state if voice is not None else None
             return CursorState(ctrl.state == ACTIVE and not tracker.paused, ctrl.pressed, ctrl.dragging,
-                               ctrl.scrolling, ctrl.scroll_axis, ctrl.lens_on)
+                               ctrl.scrolling, ctrl.scroll_axis, ctrl.lens_on,
+                               vstate if vstate in ("gravando", "transcrevendo") else None)
 
         worker = threading.Thread(target=tracker.run, name="hand-tracker", daemon=True)
         worker.start()
@@ -723,6 +760,8 @@ def main(argv=None):
             tracker.stop.set()
             worker.join(timeout=5)
             ctrl.deactivate()  # garante que nenhum botão fique preso
+            if voice is not None:
+                voice.close()
             if out is not mouse:
                 out.close()
             cap.release()

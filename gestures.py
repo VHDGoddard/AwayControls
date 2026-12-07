@@ -7,6 +7,7 @@ Gestos:
   PINCH_RIGHT -> ponta do polegar encostando na ponta do dedo médio (botão direito)
   FIST        -> punho fechado (agarra a página para rolar)
   LENS        -> "V" de paz: indicador e médio esticados (liga/desliga a lupa)
+  PHONE       -> 🤙 "telefone": polegar e mindinho esticados (segura = grava e digita a voz)
   OTHER       -> qualquer outra coisa (mão aberta, punho fechado, etc.)
 
 Há dois classificadores:
@@ -44,6 +45,7 @@ PALM_POINTS = (WRIST, INDEX_MCP, MIDDLE_MCP, RING_MCP, PINKY_MCP)
 READY, PINCH_LEFT, PINCH_RIGHT, OTHER = "PRONTO", "PINCH_LEFT", "PINCH_RIGHT", "OTHER"
 FIST = "PUNHO"  # mesmo nome do passo de calibração "mão fechada": calibrações antigas já servem
 LENS = "LUPA"   # "V" (sinal de paz): indicador e médio esticados, anelar e mínimo dobrados
+PHONE = "TELEFONE"  # 🤙 polegar e mindinho esticados, os outros dobrados: ditado por voz
 
 
 @dataclass
@@ -90,6 +92,11 @@ class GestureConfig:
     # --- "V" (lupa) ---  esticado ~40-55, dobrado ~170+
     v_extended_max: float = 75.0        # indicador e médio esticados
     v_curled_min: float = 130.0         # anelar e mínimo dobrados
+
+    # --- 🤙 telefone (voz) ---
+    phone_pinky_max: float = 80.0       # mindinho esticado
+    phone_curled_min: float = 130.0     # indicador, médio e anelar dobrados
+    phone_thumb_min: float = 0.55       # polegar aberto (longe da base do indicador, em palmas)
 
 
 @dataclass
@@ -178,6 +185,13 @@ def is_v_shape(f: HandFeatures, cfg: GestureConfig) -> bool:
             and b["anelar"] >= cfg.v_curled_min and b["minimo"] >= cfg.v_curled_min)
 
 
+def is_phone_shape(f: HandFeatures, cfg: GestureConfig) -> bool:
+    b = f.bends
+    return (b["minimo"] <= cfg.phone_pinky_max
+            and min(b["indicador"], b["medio"], b["anelar"]) >= cfg.phone_curled_min
+            and f.thumb_spread >= cfg.phone_thumb_min)
+
+
 def is_ready_shape(f: HandFeatures, cfg: GestureConfig) -> bool:
     return (
         cfg.ready_mean_bend_min <= f.mean_bend <= cfg.ready_mean_bend_max
@@ -238,6 +252,8 @@ class GestureClassifier:
         pinch = self.pinches.update(f, allowed=not is_fist)
         if pinch:
             return pinch
+        if is_phone_shape(f, self.cfg):
+            return PHONE
         if is_fist_shape(f, self.cfg):
             return FIST
         if is_v_shape(f, self.cfg):
@@ -346,6 +362,9 @@ class CalibratedClassifier:
         if is_v_shape(f, GestureConfig()):
             self.pinches.reset()
             return LENS
+        if is_phone_shape(f, GestureConfig()):
+            self.pinches.reset()
+            return PHONE
         label = self.predict(f.vector())
         if label == FIST:
             self.pinches.reset()

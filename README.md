@@ -12,6 +12,7 @@ Funciona com vários monitores e tem um cursor próprio, em círculo e animado.
 | **Polegar + dedo médio** se encostando | Clique direito |
 | **Punho fechado** + mover a mão | **Agarra a página e arrasta** (rolar), como no celular |
 | **"V"** (sinal de paz) segurado ~0,4 s | Liga/desliga a **lupa** |
+| **🤙 Telefone** (polegar + mindinho) **segurado** | **Grava a voz**; ao soltar, transcreve e **digita** no campo em foco |
 | Abrir a mão | O cursor para (como levantar o mouse da mesa) |
 | Ficar ~2 s sem o PRONTO, deixar a mão em repouso por ~1 s ou tirá-la da câmera | Desativa (o próximo PRONTO recentraliza) |
 
@@ -50,6 +51,8 @@ python hand_mouse.py --scroll-speed 2  # rolagem mais rápida (1 = acompanha a m
 python hand_mouse.py --scroll-invert   # inverte o sentido da rolagem
 python hand_mouse.py --no-inertia      # ao soltar o punho, a página para na hora
 python hand_mouse.py --zoom 3 --lens-radius 250  # lupa mais forte e maior
+python hand_mouse.py --voice bom       # ditado com o modelo mais preciso (rapido / intermediario / bom / off)
+python hand_mouse.py --list-mics       # lista os microfones; depois use --mic NÚMERO
 python hand_mouse.py --no-overlay      # sem o cursor-círculo
 python hand_mouse.py --keep-system-cursor  # mostra a setinha do Windows junto com o círculo
 python hand_mouse.py --debug           # mostra medidas dos gestos e tempos (ms) na janela
@@ -62,7 +65,7 @@ python hand_mouse.py --no-preview      # sem a janela da câmera
 
 Teclas na janela da câmera: `q`/`Esc` sair · `p` pausar · `c` recentralizar · `d` debug · `l` lupa.
 Atalhos globais: **Ctrl+Alt+H** pausa e retoma de qualquer lugar (útil se ele ativar sem querer) e
-**Ctrl+Alt+L** liga/desliga a lupa.
+**Ctrl+Alt+L** liga/desliga a lupa. **Ctrl+Alt+V** liga/desliga a gravação de voz (e `v` na janela da câmera).
 
 ## Intenção: quando a mão está ali para controlar
 
@@ -110,6 +113,36 @@ conteúdo pra cima. Voltar a mão traz o conteúdo de volta, como segurar a pág
 - O cursor fica parado enquanto você rola. O cursor-círculo fica roxo e mostra o eixo.
 
 O punho usa o passo "mão fechada" da calibração, que **já existia**: não precisa recalibrar.
+
+## Ditado por voz (🤙)
+
+Faça o gesto de **telefone** (polegar e mindinho esticados, os outros dedos dobrados) e **segure
+enquanto fala**, como um walkie-talkie. Ao soltar, o app transcreve e **digita o texto** no campo que
+estiver em foco (navegador, chat, documento...). Funciona com o modo mão ativo ou não, e o cursor
+fica parado enquanto você fala. Também dá para usar sem o gesto: **Ctrl+Alt+V** (ou `v` na janela da
+câmera) começa e para a gravação.
+
+Tudo roda **no seu PC** com o [faster-whisper](https://github.com/SYSTRAN/faster-whisper), uma versão
+otimizada do Whisper. Nenhum áudio sai do computador. Três qualidades (`--voice`):
+
+| Opção | Modelo | Download | Para quem |
+|---|---|---|---|
+| `rapido` | Whisper base | ~145 MB | qualquer PC, resposta quase instantânea |
+| `intermediario` | Whisper small | ~480 MB | CPU razoável |
+| `bom` | Whisper large-v3-turbo | ~1,6 GB | placa de vídeo NVIDIA (na CPU funciona, mas é lento) |
+| `auto` (padrão) | `bom` com placa NVIDIA, senão `intermediario` | | |
+
+- O modelo é **baixado só na primeira vez** e carregado em segundo plano: a câmera não espera. A janela
+  mostra o estado (`voz: carregando...`, `pronta`, `gravando...`, `transcrevendo...`).
+- Idioma: português por padrão. `--language en`, `--language es`... ou `--language auto` para detectar.
+- Microfone: usa o padrão do Windows (o fone Bluetooth, se for ele o padrão). `--list-mics` lista os
+  microfones e `--mic 3` (ou parte do nome) escolhe outro.
+- Placa NVIDIA: o app tenta usá-la sozinho. Se faltarem as bibliotecas CUDA 12/cuDNN 9, ele avisa e
+  usa a CPU.
+- Silêncio e gravações muito curtas são ignorados, e frases que o Whisper costuma "inventar" com ruído
+  (como "Legendas pela comunidade Amara.org") são descartadas.
+- Enquanto o ditado digita, a janela da câmera ignora as teclas, para uma letra "q" no texto não
+  fechar o app.
 
 ## Lupa
 
@@ -220,6 +253,7 @@ quando o polegar apenas passa na frente do dedo.
 - `calibration.py`: assistente de calibração
 - `intent.py`: intenção (postura de controle × repouso)
 - `ui.py`: interface em Qt (janela da câmera, cursor-círculo animado e lupa)
+- `voice.py`: ditado por voz (Whisper local via faster-whisper)
 - `controller.py`: máquina de estados, suavização e cliques
 - `smoothing.py`: cursor suave (desliza entre os quadros da câmera)
 - `tests/`: testes que rodam sem câmera (`pip install pytest && python -m pytest tests`)

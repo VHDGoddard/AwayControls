@@ -30,7 +30,8 @@ from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 # Métricas da interface, mostradas no --debug (atualizações/s do círculo e custo).
 UI_STATS: dict[str, float] = {}
 
-ACCENT = {"left": QColor(64, 156, 255), "right": QColor(255, 146, 64), "scroll": QColor(176, 112, 255)}
+ACCENT = {"left": QColor(64, 156, 255), "right": QColor(255, 146, 64), "scroll": QColor(176, 112, 255),
+          "voice": QColor(240, 60, 70)}
 
 
 @dataclass
@@ -41,6 +42,7 @@ class CursorState:
     scrolling: bool = False      # punho fechado agarrando a página
     scroll_axis: str | None = None  # "x", "y" ou None (decidindo)
     lens: bool = False           # lupa ligada (independe de "active")
+    voice: str | None = None     # ditado: "gravando" / "transcrevendo" / None
 
 
 def _clamp01(x: float) -> float:
@@ -239,6 +241,7 @@ class CursorOverlay(QWidget):
         self.topmost_group: list[QWidget] = []
         self._last_raise = 0.0
         self._last_icon = None
+        self.voice_state: str | None = None
 
     def _sync_system_cursor(self, now: float, force: bool = False) -> None:
         """Perto da barra de tarefas / Menu Iniciar: mostra a setinha do sistema e
@@ -280,8 +283,10 @@ class CursorOverlay(QWidget):
 
     def _tick(self, now: float, dt: float) -> None:
         st = self.get_state()
+        visible = st.active or st.voice is not None  # ditando: mostra o cursor mesmo com o modo mão parado
+        self.voice_state = st.voice
 
-        if st.active and (not self.shown or self.vanish_t is not None):
+        if visible and (not self.shown or self.vanish_t is not None):
             if not self.shown:
                 self.appear_t = now
             self.vanish_t = None
@@ -289,7 +294,7 @@ class CursorOverlay(QWidget):
             self._place()
             self.show()
             self._sync_system_cursor(now, force=True)
-        elif not st.active and self.shown and self.vanish_t is None:
+        elif not visible and self.shown and self.vanish_t is None:
             self.vanish_t = now
             if self.hider:
                 self.hider.restore()
@@ -309,7 +314,9 @@ class CursorOverlay(QWidget):
         pressing = abs(target - self.press_amt) > 0.002
         self.press_amt = (self.press_amt + (target - self.press_amt) * (1 - math.exp(-dt * 22))
                           if pressing else target)
-        if st.scrolling:
+        if st.voice:
+            self.icon = "mic" if st.voice == "gravando" else "thinking"
+        elif st.scrolling:
             self.icon = {"x": "scroll_x", "y": "scroll_y"}.get(st.scroll_axis or "", "grab")
         else:
             self.icon = "drag" if st.dragging else (st.pressed or "pointer")
@@ -320,7 +327,7 @@ class CursorOverlay(QWidget):
         # Só redesenha quando o DESENHO muda (animação, clique, ícone). Para só
         # acompanhar o cursor basta mover a janela: redesenhar a cada tick custava caro.
         animating = (self.appear_t is not None and now - self.appear_t < self.APPEAR + 0.4) \
-            or self.vanish_t is not None or self.ripples or pressing
+            or self.vanish_t is not None or self.ripples or pressing or st.voice is not None
         if animating or self.icon != self._last_icon:
             self._last_icon = self.icon
             self.update()
@@ -384,6 +391,14 @@ class CursorOverlay(QWidget):
             p.drawEllipse(c, rr, rr)
 
         r_eff = max(1.0, r * (1 - 0.28 * press))
+        if getattr(self, "voice_state", None) == "gravando":  # gravando: anel vermelho pulsando
+            pulse = 0.5 + 0.5 * math.sin(self.now * 2 * math.pi * 1.4)
+            red = QColor(ACCENT["voice"])
+            red.setAlphaF(alpha * (0.45 + 0.45 * pulse))
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(red, 3.0))
+            rr = r_eff + 6 + 4 * pulse
+            p.drawEllipse(c, rr, rr)
         fill = QColor(255, 255, 255)
         fill.setAlphaF(alpha * 0.30)
         if press > 0.01:  # mistura com a cor do botão
@@ -448,6 +463,23 @@ class CursorOverlay(QWidget):
             p.drawPolygon(QPolygonF([QPointF(12, 3), QPointF(7.5, 8.5), QPointF(16.5, 8.5)]))
             p.drawPolygon(QPolygonF([QPointF(12, 21), QPointF(7.5, 15.5), QPointF(16.5, 15.5)]))
             p.restore()
+        elif self.icon == "mic":  # microfone (gravando)
+            p.setPen(Qt.NoPen)
+            p.setBrush(ACCENT["voice"])
+            p.drawRoundedRect(QRectF(9, 4, 6, 10), 3, 3)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(white, 1.6, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(QRectF(6.5, 6, 11, 11), 200 * 16, 140 * 16)
+            p.drawLine(QPointF(12, 17), QPointF(12, 20))
+            p.drawLine(QPointF(9, 20), QPointF(15, 20))
+        elif self.icon == "thinking":  # transcrevendo: três pontinhos "andando"
+            p.setPen(Qt.NoPen)
+            for i in range(3):
+                k = 0.5 + 0.5 * math.sin(self.now * 2 * math.pi * 1.6 - i * 0.9)
+                dot = QColor(255, 255, 255)
+                dot.setAlphaF(0.35 + 0.65 * k)
+                p.setBrush(dot)
+                p.drawEllipse(QPointF(6.5 + i * 5.5, 12), 1.9 + 0.5 * k, 1.9 + 0.5 * k)
         elif self.icon == "grab":  # punho fechado
             p.setPen(QPen(white, 1.5))
             p.setBrush(ACCENT["scroll"])
@@ -672,6 +704,9 @@ class PreviewWindow(QWidget):
         self.label.setPixmap(QPixmap.fromImage(img))
 
     def keyPressEvent(self, event) -> None:
+        voice = getattr(self.tracker, "voice", None)
+        if voice is not None and voice.typing:
+            return  # é o ditado digitando (com esta janela em foco): não é atalho
         text = event.text().lower()
         if event.key() == Qt.Key_Escape or text == "q":
             if self.tracker.calib:
