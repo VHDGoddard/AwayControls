@@ -201,6 +201,31 @@ desliga esse ajuste.
 - No `--debug`, `gesto_piscou/s` mostra quantas vezes por segundo o gesto piscou e o cursor seguiu
   mesmo assim.
 
+## Pouca luz
+
+Com pouca luz a webcam aumenta o tempo de exposição de cada quadro. Quando passa de 33 ms, ela
+**cai para ~15 fps** e a imagem **borra**: o app fica lento e perde a mão. Duas ferramentas:
+
+1. **Modo pouca luz (automático):** quando a imagem escurece, o app tira o ruído e clareia a imagem
+   antes do MediaPipe (~2–5 ms por quadro; na luz normal fica desligado e não custa nada). Clarear sem
+   tirar o ruído **piora** a detecção, por isso o filtro vem antes. Medido em fotos de mãos escurecidas
+   com o ruído de uma webcam simples:
+
+   | Luz | Sem o modo | Com o modo |
+   |---|---|---|
+   | 35% | 4,3 de 6 mãos | 6 de 6 |
+   | 20% | 2,7 de 6 | 6 de 6 |
+   | 12% | 1,0 de 6 | 5 de 6 |
+
+   `--low-light on` força ligado e `--low-light off` desliga.
+2. **Travar a exposição da câmera:** o modo pouca luz não recupera os quadros que a câmera deixou de
+   mandar nem tira o borrão. Para o escuro de verdade, trave a câmera numa exposição curta: ela fica em
+   30 fps e sem borrão, a imagem sai escura, e o modo pouca luz clareia.
+   - `--camera-settings` abre a janela de configurações do driver da webcam (Windows). Procure por
+     "exposição" (desmarque o automático) e "compensação de pouca luz" (desligue).
+   - Ou `--exposure -6` (ou `-5`, `-7`; menor = mais curta). Nem toda webcam aceita; o terminal mostra o
+     valor que ela informa.
+
 ## Cursor suave (opcional)
 
 Por padrão, o cursor vai direto para a posição calculada a cada quadro da câmera: é o modo mais fiel
@@ -262,6 +287,7 @@ quando o polegar apenas passa na frente do dedo.
 - `intent.py`: intenção (postura de controle × repouso)
 - `ui.py`: interface em Qt (janela da câmera, cursor-círculo animado e lupa)
 - `voice.py`: ditado por voz (Whisper local via faster-whisper)
+- `lowlight.py`: modo pouca luz (tira o ruído e clareia a imagem)
 - `controller.py`: máquina de estados, suavização e cliques
 - `smoothing.py`: cursor suave (desliza entre os quadros da câmera)
 - `tests/`: testes que rodam sem câmera (`pip install pytest && python -m pytest tests`)

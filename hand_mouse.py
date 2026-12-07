@@ -244,7 +244,8 @@ def ensure_model(kind: str) -> str:
     return path
 
 
-def open_camera(index: int, width: int, height: int, fps: int = 30) -> cv2.VideoCapture:
+def open_camera(index: int, width: int, height: int, fps: int = 30,
+                exposure: float | None = None, settings: bool = False) -> cv2.VideoCapture:
     backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
     cap = cv2.VideoCapture(index, backend)
     if not cap.isOpened():
@@ -257,6 +258,18 @@ def open_camera(index: int, width: int, height: int, fps: int = 30) -> cv2.Video
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_FPS, fps)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # sempre o frame mais novo (menos atraso)
+    if exposure is not None:
+        # Exposição manual e curta: a câmera não cai para 15 fps no escuro e não borra;
+        # a imagem fica escura, e o modo pouca luz clareia. No Windows a escala é log2
+        # dos segundos: -5 = 1/32 s, -6 = 1/64 s, -7 = 1/128 s. Nem toda webcam aceita.
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)  # "manual" (V4L2/MSMF); no DSHOW basta a exposição
+        cap.set(cv2.CAP_PROP_EXPOSURE, exposure)
+        print(f"Exposição pedida: {exposure} | a câmera informa: {cap.get(cv2.CAP_PROP_EXPOSURE)}")
+    if settings:
+        # Janela de configurações do próprio driver da webcam (Windows/DirectShow):
+        # exposição, ganho, "compensação de pouca luz"... vale enquanto a câmera estiver aberta.
+        if not cap.set(cv2.CAP_PROP_SETTINGS, 1):
+            print("[aviso] esta webcam/driver não abriu a janela de configurações")
     return cap
 
 
@@ -312,7 +325,7 @@ class ThreadedCamera:
 # -------------------------------------------------------------------- preview
 def draw_preview(frame, landmarks_px, pose, ctrl: Controller, feats, paused, debug, fps,
                  classifier_name="", calib_lines=None, thresholds=None, arm=None, arm_side=None,
-                 timings=None, intent_mode="", camera_fps=None, voice_msg=None):
+                 timings=None, intent_mode="", camera_fps=None, voice_msg=None, light_msg=None):
     h, w = frame.shape[:2]
     if arm is not None and arm.shoulder is not None:  # braço: verde = liberado, vermelho = travado
         color = (0, 200, 0) if arm.ok else (0, 0, 230)
@@ -348,6 +361,8 @@ def draw_preview(frame, landmarks_px, pose, ctrl: Controller, feats, paused, deb
     if (ctrl.scrolling or ctrl.coasting) and not calib_lines:
         axis = {"x": "horizontal", "y": "vertical"}.get(ctrl.scroll_axis or "", "decidindo o eixo")
         lines.append("deslizando (inercia)" if ctrl.coasting else f"rolando: {axis}")
+    if light_msg:
+        lines.append(light_msg)
     if voice_msg and not calib_lines:
         lines.append(f"voz: {voice_msg}")
     if ctrl.lens_on and not calib_lines:
@@ -407,6 +422,7 @@ class Tracker:
         self._pose_px = None
         self.ui_stats: dict = {}  # métricas da interface (preenchidas por ui.py), só para o --debug
         self.voice = None         # VoiceTyper (ditado), se ligado
+        self.enhancer = None      # LowLightEnhancer (modo pouca luz), se ligado
 
     def latest(self):
         with self._lock:
@@ -484,6 +500,9 @@ class Tracker:
             ts = max(int(t * 1000), last_ts + 1)
             last_ts = ts
             n += 1
+            if self.enhancer is not None:  # pouca luz: tira o ruído e clareia (só quando escuro)
+                raw = self.enhancer.process(raw)
+            t_light = time.perf_counter()
 
             # Detecta na imagem ORIGINAL (o modelo do corpo sabe o lado certo assim)
             # e espelha só as coordenadas, para o preview e o movimento.
@@ -547,7 +566,7 @@ class Tracker:
             if dt > 0:  # média do intervalo (média de 1/dt exagera quando os intervalos variam)
                 avg_dt = 0.9 * avg_dt + 0.1 * dt if avg_dt else dt
                 fps = 1.0 / avg_dt
-            new = {"camera": (t0 - t_wait) * 1000, "mao": (t1 - t0) * 1000,
+            new = {"camera": (t0 - t_wait) * 1000, "luz": (t_light - t0) * 1000, "mao": (t1 - t_light) * 1000,
                    "corpo": (t2 - t1) * 1000, "total": (t3 - t0) * 1000}
             timings = {k: 0.9 * timings.get(k, v) + 0.1 * v for k, v in new.items()}
             if t - flick_t >= 1.0:  # quantas vezes por segundo o gesto "piscou" e o cursor seguiu
@@ -563,7 +582,8 @@ class Tracker:
                              status if gate.enabled else None, gate.cfg.side,
                              {**timings, **self.ui_stats, "gesto_piscou/s": flicker_rate}, gate.mode,
                              getattr(self.cap, "fps", None),
-                             self.voice.message if self.voice is not None else None)
+                             self.voice.message if self.voice is not None else None,
+                             self.enhancer.status() if self.enhancer is not None else None)
                 with self._lock:
                     self._frame, self._frame_id = frame, self._frame_id + 1
 
@@ -575,6 +595,13 @@ def parse_args(argv=None):
     p.add_argument("--width", type=int, default=640)
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--fps", type=int, default=30, help="fps pedido à webcam (60 se ela suportar)")
+    p.add_argument("--low-light", choices=["auto", "on", "off"], default="auto",
+                   help="modo pouca luz: tira o ruído e clareia a imagem quando ela escurece (padrão auto)")
+    p.add_argument("--exposure", type=float, default=None,
+                   help="exposição manual da webcam (Windows: -5, -6, -7...; menor = mais curta). Evita "
+                        "que ela caia para 15 fps e borre no escuro; combine com o modo pouca luz")
+    p.add_argument("--camera-settings", action="store_true",
+                   help="abre a janela de configurações do driver da webcam (Windows)")
     p.add_argument("--arm", choices=["right", "left", "off"], default="right",
                    help="braço que controla: a mão dele precisa estar em postura de controle para "
                         "ativar (padrão: right = direito; off = qualquer mão, sem checar postura)")
@@ -653,7 +680,7 @@ def main(argv=None):
     print(f"Área total: {desktop}  |  centro de ativação: {center}")
 
     mouse = DryRunMouse() if args.dry_run else PynputMouse()
-    cap = open_camera(args.camera, args.width, args.height, args.fps)
+    cap = open_camera(args.camera, args.width, args.height, args.fps, args.exposure, args.camera_settings)
     ok, frame = cap.read()
     if not ok:
         sys.exit("A câmera abriu mas não retornou imagem.")
@@ -736,6 +763,9 @@ def main(argv=None):
         import ui as _ui
         tracker.ui_stats = _ui.UI_STATS
         tracker.voice = voice
+        if args.low_light != "off":
+            from lowlight import LowLightConfig, LowLightEnhancer
+            tracker.enhancer = LowLightEnhancer(LowLightConfig(mode=args.low_light))
         hotkeys = {k: fn for k, fn in ((args.hotkey, tracker.toggle_request.set),
                                        (args.lens_hotkey, ctrl.toggle_lens),
                                        (args.voice_hotkey if voice else "", ctrl.toggle_voice)) if k}
