@@ -221,10 +221,15 @@ Com pouca luz a webcam aumenta o tempo de exposição de cada quadro. Quando pas
 2. **Travar a exposição da câmera:** o modo pouca luz não recupera os quadros que a câmera deixou de
    mandar nem tira o borrão. Para o escuro de verdade, trave a câmera numa exposição curta: ela fica em
    30 fps e sem borrão, a imagem sai escura, e o modo pouca luz clareia.
-   - `--camera-settings` abre a janela de configurações do driver da webcam (Windows). Procure por
-     "exposição" (desmarque o automático) e "compensação de pouca luz" (desligue).
-   - Ou `--exposure -6` (ou `-5`, `-7`; menor = mais curta). Nem toda webcam aceita; o terminal mostra o
-     valor que ela informa.
+   - `--exposure -6` (ou `-5`, `-7`; menor = mais curta) e `--backlight 0` (desliga a compensação de luz
+     de fundo). **Valem só enquanto o app roda:** ao abrir, o app guarda a configuração atual da webcam;
+     ao fechar, devolve e religa a exposição automática. Zoom, Teams etc. continuam normais. Nem toda
+     webcam aceita; o terminal mostra o que ela informa.
+   - `--camera-settings` abre a janela de configurações do driver da webcam (Windows), para descobrir os
+     valores. **Atenção:** o que se muda nessa janela fica gravado no driver e vale para todos os
+     programas.
+   - Se o app for fechado à força (Gerenciador de Tarefas), a configuração original volta na próxima
+     vez que ele abrir, ou na hora com `python hand_mouse.py --restore-camera`.
 
 ## Cursor suave (opcional)
 
@@ -236,6 +241,17 @@ continuam saindo no ponto exato.
 - `--cursor-hz 144` muda a frequência do deslize.
 - No Windows, o Python **3.11+** é necessário para pausas curtas precisas; no 3.10 o deslize fica
   limitado a ~64 Hz.
+
+## Arquivo de configuração
+
+Para não digitar as mesmas opções toda vez, crie um `config.json` na pasta do app, com os mesmos nomes
+da linha de comando (sem os `--`; `-` ou `_` tanto faz). Exemplo:
+
+```json
+{"exposure": -6, "backlight": 0, "voice": "intermediario"}
+```
+
+A linha de comando continua valendo por cima do arquivo. O `config.json` é pessoal e fica fora do git.
 
 ## Como funciona o movimento
 
@@ -288,6 +304,7 @@ quando o polegar apenas passa na frente do dedo.
 - `ui.py`: interface em Qt (janela da câmera, cursor-círculo animado e lupa)
 - `voice.py`: ditado por voz (Whisper local via faster-whisper)
 - `lowlight.py`: modo pouca luz (tira o ruído e clareia a imagem)
+- `camera.py`: perfil da webcam só enquanto o app roda (aplica ao abrir, restaura ao sair)
 - `controller.py`: máquina de estados, suavização e cliques
 - `smoothing.py`: cursor suave (desliza entre os quadros da câmera)
 - `tests/`: testes que rodam sem câmera (`pip install pytest && python -m pytest tests`)

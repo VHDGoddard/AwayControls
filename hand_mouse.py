@@ -20,6 +20,7 @@ Atalhos globais (qualquer janela em foco): Ctrl+Alt+H = pausar   Ctrl+Alt+L = lu
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from collections import deque
 import queue
@@ -244,8 +245,7 @@ def ensure_model(kind: str) -> str:
     return path
 
 
-def open_camera(index: int, width: int, height: int, fps: int = 30,
-                exposure: float | None = None, settings: bool = False) -> cv2.VideoCapture:
+def open_camera(index: int, width: int, height: int, fps: int = 30, settings: bool = False) -> cv2.VideoCapture:
     backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
     cap = cv2.VideoCapture(index, backend)
     if not cap.isOpened():
@@ -258,16 +258,10 @@ def open_camera(index: int, width: int, height: int, fps: int = 30,
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_FPS, fps)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # sempre o frame mais novo (menos atraso)
-    if exposure is not None:
-        # Exposição manual e curta: a câmera não cai para 15 fps no escuro e não borra;
-        # a imagem fica escura, e o modo pouca luz clareia. No Windows a escala é log2
-        # dos segundos: -5 = 1/32 s, -6 = 1/64 s, -7 = 1/128 s. Nem toda webcam aceita.
-        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)  # "manual" (V4L2/MSMF); no DSHOW basta a exposição
-        cap.set(cv2.CAP_PROP_EXPOSURE, exposure)
-        print(f"Exposição pedida: {exposure} | a câmera informa: {cap.get(cv2.CAP_PROP_EXPOSURE)}")
     if settings:
-        # Janela de configurações do próprio driver da webcam (Windows/DirectShow):
-        # exposição, ganho, "compensação de pouca luz"... vale enquanto a câmera estiver aberta.
+        # Janela de configurações do próprio driver da webcam (Windows/DirectShow).
+        # ATENÇÃO: o que se muda nela fica gravado no driver e vale para todos os programas;
+        # para valer só no app, use --exposure/--backlight/--gain (são restaurados ao sair).
         if not cap.set(cv2.CAP_PROP_SETTINGS, 1):
             print("[aviso] esta webcam/driver não abriu a janela de configurações")
     return cap
@@ -316,9 +310,15 @@ class ThreadedCamera:
             self._seen = self._id
             return True, self._frame
 
-    def release(self) -> None:
+    def release(self, on_close=None) -> None:
+        """Para a leitura; `on_close` roda com a câmera ainda aberta (ex.: restaurar ajustes)."""
         self._running = False
         self._thread.join(timeout=2)
+        if on_close is not None:
+            try:
+                on_close()
+            except Exception as e:
+                print(f"[aviso] ao fechar a câmera: {e}")
         self.cap.release()
 
 
@@ -597,9 +597,16 @@ def parse_args(argv=None):
     p.add_argument("--fps", type=int, default=30, help="fps pedido à webcam (60 se ela suportar)")
     p.add_argument("--low-light", choices=["auto", "on", "off"], default="auto",
                    help="modo pouca luz: tira o ruído e clareia a imagem quando ela escurece (padrão auto)")
+    p.add_argument("--backlight", type=float, default=None,
+                   help="compensação de luz de fundo da webcam (0 = desligada). Só enquanto o app roda")
+    p.add_argument("--gain", type=float, default=None, help="ganho da webcam. Só enquanto o app roda")
+    p.add_argument("--restore-camera", action="store_true",
+                   help="devolve a configuração original da webcam (se o app foi fechado à força) e sai")
+    p.add_argument("--no-restore-auto-exposure", dest="camera_restore_auto", action="store_false",
+                   help="ao sair, não religa a exposição automática da webcam")
     p.add_argument("--exposure", type=float, default=None,
                    help="exposição manual da webcam (Windows: -5, -6, -7...; menor = mais curta). Evita "
-                        "que ela caia para 15 fps e borre no escuro; combine com o modo pouca luz")
+                        "que ela caia para 15 fps e borre no escuro. Só enquanto o app roda")
     p.add_argument("--camera-settings", action="store_true",
                    help="abre a janela de configurações do driver da webcam (Windows)")
     p.add_argument("--arm", choices=["right", "left", "off"], default="right",
@@ -652,11 +659,38 @@ def parse_args(argv=None):
                    help="ignora o calibration.json e usa as regras padrão")
     p.add_argument("--hotkey", default="<ctrl>+<alt>+h",
                    help="atalho global para pausar/retomar (formato pynput; '' desativa)")
+    config = load_config(CONFIG_PATH)
+    known = {a.dest for a in p._actions}
+    unknown = sorted(set(config) - known)
+    if unknown:
+        print(f"[aviso] {CONFIG_PATH}: opções desconhecidas ignoradas: {', '.join(unknown)}")
+    p.set_defaults(**{k: v for k, v in config.items() if k in known})  # a linha de comando ainda manda
     return p.parse_args(argv)
+
+
+CONFIG_PATH = os.path.join(HERE, "config.json")
+
+
+def load_config(path: str = CONFIG_PATH) -> dict:
+    """Opções salvas (mesmos nomes da linha de comando, com _ no lugar de -), ex.:
+    {"exposure": -6, "backlight": 0, "voice": "intermediario"}"""
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return {k.replace("-", "_"): v for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError) as e:
+        print(f"[aviso] não consegui ler {path} ({e}); usando os padrões")
+        return {}
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.restore_camera:
+        from camera import restore_pending
+        restore_pending(lambda idx: open_camera(idx, args.width, args.height))
+        return
     if args.list_mics:
         from voice import list_microphones
         print(list_microphones())
@@ -680,7 +714,13 @@ def main(argv=None):
     print(f"Área total: {desktop}  |  centro de ativação: {center}")
 
     mouse = DryRunMouse() if args.dry_run else PynputMouse()
-    cap = open_camera(args.camera, args.width, args.height, args.fps, args.exposure, args.camera_settings)
+    cap = open_camera(args.camera, args.width, args.height, args.fps, args.camera_settings)
+    # perfil de câmera só enquanto o app roda: guarda os valores atuais e restaura ao sair
+    from camera import CameraProfile, CameraSettings
+    cam_settings = CameraSettings(cap, args.camera, restore_auto=args.camera_restore_auto)
+    cam_settings.apply(CameraProfile(args.exposure, args.backlight, args.gain))
+    import atexit
+    atexit.register(cam_settings.restore)  # rede de segurança: qualquer saída do Python (já restaurado = nada)
     ok, frame = cap.read()
     if not ok:
         sys.exit("A câmera abriu mas não retornou imagem.")
@@ -801,7 +841,7 @@ def main(argv=None):
                 voice.close()
             if out is not mouse:
                 out.close()
-            cap.release()
+            cap.release(on_close=cam_settings.restore)
             if pose_landmarker is not None:
                 pose_landmarker.close()
     if tracker.error:

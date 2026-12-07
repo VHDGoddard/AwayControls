@@ -9,3 +9,7 @@ __pycache__/
 
 # calibração pessoal (medidas da sua mão e postura)
 calibration.json
+
+# configurações pessoais e estado da câmera
+config.json
+camera_restore.json
