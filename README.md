@@ -52,6 +52,7 @@ python hand_mouse.py --scroll-invert   # inverte o sentido da rolagem
 python hand_mouse.py --no-inertia      # ao soltar o punho, a página para na hora
 python hand_mouse.py --zoom 3 --lens-radius 250  # lupa mais forte e maior
 python hand_mouse.py --voice bom       # ditado com o modelo mais preciso (rapido / intermediario / bom / off)
+python hand_mouse.py --test-mic        # fale: mostra qual microfone captou a sua voz
 python hand_mouse.py --list-mics       # lista os microfones; depois use --mic NÚMERO
 python hand_mouse.py --no-overlay      # sem o cursor-círculo
 python hand_mouse.py --keep-system-cursor  # mostra a setinha do Windows junto com o círculo
@@ -135,10 +136,17 @@ otimizada do Whisper. Nenhum áudio sai do computador. Três qualidades (`--voic
 - O modelo é **baixado só na primeira vez** e carregado em segundo plano: a câmera não espera. A janela
   mostra o estado (`voz: carregando...`, `pronta`, `gravando...`, `transcrevendo...`).
 - Idioma: português por padrão. `--language en`, `--language es`... ou `--language auto` para detectar.
-- Microfone: usa o padrão do Windows (o fone Bluetooth, se for ele o padrão). `--list-mics` lista os
-  microfones e `--mic 3` (ou parte do nome) escolhe outro.
-- Placa NVIDIA: o app tenta usá-la sozinho. Se faltarem as bibliotecas CUDA 12/cuDNN 9, ele avisa e
-  usa a CPU.
+- **Microfone:** usa o padrão do Windows. **`--test-mic`** grava 2 s de cada microfone enquanto você
+  fala e diz qual captou a sua voz (e se precisa de `--mic`). `--list-mics` lista todos; os nomes se
+  repetem porque o Windows tem vários sistemas de áudio, mas é o mesmo aparelho. Fones Bluetooth no
+  modo "Hands-Free" (8000 Hz) têm qualidade de ligação e pioram a transcrição.
+- **Placa NVIDIA:** o app testa a placa ao carregar. Se faltarem as bibliotecas CUDA 12 (erro
+  `cublas64_12.dll`), ele usa a CPU sozinho (com `auto`, cai para o `intermediario`) e não perde o que
+  você falou. Para ligar a placa, instale as bibliotecas uma vez, como pacotes Python:
+
+  ```bash
+  .venv\Scripts\python -m pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+  ```
 - Silêncio e gravações muito curtas são ignorados, e frases que o Whisper costuma "inventar" com ruído
   (como "Legendas pela comunidade Amara.org") são descartadas.
 - Enquanto o ditado digita, a janela da câmera ignora as teclas, para uma letra "q" no texto não

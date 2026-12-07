@@ -13,6 +13,7 @@ carregado em segundo plano, então a câmera não espera. Nenhum áudio sai do P
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -33,6 +34,34 @@ HALLUCINATIONS = ("amara.org", "inscreva-se no canal", "legendas pela comunidade
 LOADING, READY_, RECORDING, TRANSCRIBING, ERROR = "carregando", "pronto", "gravando", "transcrevendo", "erro"
 
 
+GPU_HINT = ("Para usar a placa de vídeo no ditado, instale as bibliotecas CUDA 12 (uma vez só):\n"
+            "    .venv\\Scripts\\python -m pip install nvidia-cublas-cu12 \"nvidia-cudnn-cu12==9.*\"")
+GPU, CPU = "placa de video", "CPU"
+
+
+def add_nvidia_dll_dirs() -> list[str]:
+    """Windows: as bibliotecas CUDA instaladas via pip (nvidia-cublas-cu12,
+    nvidia-cudnn-cu12) ficam em site-packages/nvidia/*/bin, fora do caminho em
+    que o Windows procura DLLs. Coloca essas pastas no caminho."""
+    if sys.platform != "win32":
+        return []
+    import importlib.util
+    import os
+    added = []
+    for pkg in ("nvidia.cublas", "nvidia.cudnn", "nvidia.cuda_runtime", "nvidia.cuda_nvrtc"):
+        try:
+            spec = importlib.util.find_spec(pkg)
+        except (ImportError, ValueError):
+            spec = None
+        for base in (spec.submodule_search_locations or []) if spec else []:
+            path = os.path.join(base, "bin")
+            if os.path.isdir(path) and path not in added:
+                os.add_dll_directory(path)
+                os.environ["PATH"] = path + os.pathsep + os.environ.get("PATH", "")
+                added.append(path)
+    return added
+
+
 def cuda_available() -> bool:
     try:
         import ctranslate2
@@ -41,21 +70,27 @@ def cuda_available() -> bool:
         return False
 
 
-def resolve_quality(quality: str) -> str:
-    if quality == "auto":
-        return "bom" if cuda_available() else "intermediario"
-    return quality
+def is_gpu_error(e: Exception) -> bool:
+    msg = str(e).lower()
+    return any(k in msg for k in ("cublas", "cudnn", "cuda", "cudart"))
 
 
-def default_model_factory(model_name: str):
-    """Carrega o Whisper na placa de vídeo se der; senão na CPU (int8)."""
+def load_whisper(model_name: str, device: str):
+    """Carrega o Whisper. Na placa de vídeo, faz uma transcrição de teste: a falta
+    das bibliotecas CUDA (cublas64_12.dll, cuDNN) só aparece ao transcrever."""
     from faster_whisper import WhisperModel
-    if cuda_available():
-        try:
-            return WhisperModel(model_name, device="cuda", compute_type="float16"), "placa de video"
-        except Exception as e:  # ex.: faltam as DLLs do CUDA/cuDNN no Windows
-            print(f"[voz] placa de vídeo indisponível ({e}); usando a CPU")
-    return WhisperModel(model_name, device="cpu", compute_type="int8"), "CPU"
+    if device == "cuda":
+        model = WhisperModel(model_name, device="cuda", compute_type="float16")
+        segments, _ = model.transcribe(np.zeros(SAMPLE_RATE, np.float32), language="en", vad_filter=False)
+        list(segments)
+        return model
+    return WhisperModel(model_name, device="cpu", compute_type="int8")
+
+
+def resolve_quality(quality: str, gpu: bool | None = None) -> str:
+    if quality == "auto":
+        return "bom" if (cuda_available() if gpu is None else gpu) else "intermediario"
+    return quality
 
 
 def clean_text(text: str) -> str:
@@ -122,18 +157,21 @@ class VoiceTyper:
     """Liga o gesto ao Whisper. start()/stop() são chamados pelo controlador."""
 
     def __init__(self, cfg: VoiceConfig | None = None, recorder=None,
-                 model_factory: Callable = default_model_factory, typer: Callable[[str], None] = pynput_typer,
-                 log: Callable[[str], None] = print):
+                 model_factory: Callable[[str, str], object] = load_whisper,
+                 typer: Callable[[str], None] = pynput_typer, log: Callable[[str], None] = print,
+                 gpu: bool | None = None):
         self.cfg = cfg or VoiceConfig()
-        self.quality = resolve_quality(self.cfg.quality)
-        self.model_name, self.beam = QUALITIES[self.quality]
         self.recorder = recorder or MicRecorder()
         self.model_factory, self.typer, self.log = model_factory, typer, log
+        self._gpu_hint = gpu  # None = detectar (testes podem forçar)
+        self.quality = resolve_quality(self.cfg.quality, gpu if gpu is not None else False)
+        self.model_name, self.beam = QUALITIES[self.quality]
         self.model = None
         self.where = ""
         self.state = LOADING
-        self.message = f"carregando modelo {self.quality} ({self.model_name})..."
+        self.message = "carregando o modelo de voz..."
         self.last_text = ""
+        self._load_failed = False
         self._model_ready = threading.Event()
         self._jobs: queue.Queue = queue.Queue()
         self._recording = False
@@ -142,16 +180,39 @@ class VoiceTyper:
         threading.Thread(target=self._work, name="voz-transcricao", daemon=True).start()
 
     # -------------------------------------------------------------- modelo
+    def _set_quality(self, quality: str) -> None:
+        self.quality = quality
+        self.model_name, self.beam = QUALITIES[quality]
+
+    def _load_cpu(self) -> None:
+        self.model, self.where = self.model_factory(self.model_name, "cpu"), CPU
+
     def _load(self) -> None:
         try:
             t0 = time.monotonic()
+            add_nvidia_dll_dirs()
+            gpu = cuda_available() if self._gpu_hint is None else self._gpu_hint
+            self._set_quality(resolve_quality(self.cfg.quality, gpu))
+            self.message = f"carregando modelo {self.quality} ({self.model_name})..."
             self.log(f"[voz] carregando o modelo '{self.quality}' ({self.model_name}); "
                      "na primeira vez ele é baixado e pode demorar...")
-            self.model, self.where = self.model_factory(self.model_name)
-            self.log(f"[voz] pronto ({self.where}, {time.monotonic() - t0:.1f} s). Segure o 🤙 e fale.")
+            if gpu:
+                try:
+                    self.model, self.where = self.model_factory(self.model_name, "cuda"), GPU
+                except Exception as e:
+                    self.log(f"[voz] placa de vídeo NVIDIA encontrada, mas não deu para usá-la "
+                             f"({str(e).splitlines()[0][:120]}); usando a CPU.\n[voz] {GPU_HINT}")
+                    gpu = False
+                    if self.cfg.quality == "auto":  # sem placa, o "bom" fica lento demais
+                        self._set_quality("intermediario")
+            if not gpu:
+                self._load_cpu()
+            self.log(f"[voz] pronto: '{self.quality}' na {self.where} ({time.monotonic() - t0:.1f} s). "
+                     "Segure o 🤙 e fale.")
             if not self._recording:
                 self.state, self.message = READY_, f"pronta ({self.quality}, {self.where})"
         except Exception as e:
+            self._load_failed = True
             self.state, self.message = ERROR, f"erro ao carregar o modelo: {e}"
             self.log(f"[voz] {self.message}")
         finally:
@@ -159,7 +220,7 @@ class VoiceTyper:
 
     # ------------------------------------------------------------- gravação
     def start(self) -> None:
-        if self._recording or self.state == ERROR:
+        if self._recording or self._load_failed:  # só um modelo que não carregou impede gravar
             return
         try:
             self.recorder.start()
@@ -199,7 +260,18 @@ class VoiceTyper:
                 continue
             t0 = time.monotonic()
             try:
-                text = self.transcribe(audio)
+                try:
+                    text = self.transcribe(audio)
+                except Exception as e:
+                    if not (self.where == GPU and is_gpu_error(e)):
+                        raise
+                    # placa de vídeo falhou no meio do uso: recarrega na CPU e tenta de novo
+                    self.log(f"[voz] a placa de vídeo falhou ({str(e).splitlines()[0][:120]}); "
+                             f"mudando para a CPU.\n[voz] {GPU_HINT}")
+                    if self.cfg.quality == "auto":
+                        self._set_quality("intermediario")
+                    self._load_cpu()
+                    text = self.transcribe(audio)
             except Exception as e:
                 self.state, self.message = ERROR, f"erro na transcrição: {e}"
                 self.log(f"[voz] {self.message}")
@@ -230,11 +302,84 @@ class VoiceTyper:
         self._jobs.put(None)
 
 
-def list_microphones() -> str:
+def _input_devices():
+    """[(índice, nome, sistema de áudio, taxa)] dos aparelhos com entrada."""
     import sounddevice as sd
-    lines = []
+    apis = sd.query_hostapis()
+    out = []
     for i, d in enumerate(sd.query_devices()):
         if d["max_input_channels"] > 0:
-            mark = "*" if i == sd.default.device[0] else " "
-            lines.append(f"{mark} {i:3d}  {d['name']}  ({int(d['default_samplerate'])} Hz)")
-    return "\n".join(lines) or "nenhum microfone encontrado"
+            name = " ".join(str(d["name"]).split())
+            out.append((i, name, apis[d["hostapi"]]["name"], int(d["default_samplerate"])))
+    return out
+
+
+def _default_input() -> int | None:
+    import sounddevice as sd
+    try:
+        idx = sd.default.device[0]
+        return None if idx is None or idx < 0 else int(idx)
+    except Exception:
+        return None
+
+
+def list_microphones() -> str:
+    default = _default_input()
+    lines = ["Os nomes se repetem porque o Windows tem vários sistemas de áudio (MME, DirectSound,",
+             "WASAPI...): é o mesmo aparelho. O marcado com * é o padrão, usado se você não passar --mic.", ""]
+    for i, name, api, rate in _input_devices():
+        mark = "*" if i == default else " "
+        note = "  <- qualidade de telefone (Bluetooth 'Hands-Free')" if rate <= 8000 else ""
+        lines.append(f"{mark} {i:3d}  {name}  [{api}, {rate} Hz]{note}")
+    lines += ["", "Na dúvida, rode --test-mic e fale: ele mostra qual microfone captou a sua voz."]
+    return "\n".join(lines)
+
+
+def _level_bar(rms: float, width: int = 30) -> tuple[str, float]:
+    db = 20 * np.log10(max(rms, 1e-6))
+    filled = int(round(np.clip((db + 60) / 60, 0, 1) * width))
+    return "#" * filled + "." * (width - filled), db
+
+
+def test_microphones(device=None, seconds: float = 2.0, log: Callable[[str], None] = print) -> int | None:
+    """Grava `seconds` de cada microfone enquanto a pessoa fala e mostra o volume.
+    Retorna o índice do que captou mais som."""
+    devices = _input_devices()
+    if device is not None:
+        chosen = [d for d in devices if d[0] == device or (isinstance(device, str) and device.lower() in d[1].lower())]
+    else:
+        # um por aparelho físico (o Windows repete cada um em vários sistemas de áudio)
+        seen, chosen = set(), []
+        for d in devices:
+            key = d[1].lower()[:31]  # o MME corta os nomes em 31 letras
+            if key in seen or "mapeador" in key or "driver de captura" in key or "mapper" in key:
+                continue
+            seen.add(key)
+            chosen.append(d)
+    if not chosen:
+        log("Nenhum microfone encontrado.")
+        return None
+    log(f"Fale SEM PARAR (conte de 1 a 30) enquanto testo {len(chosen)} microfone(s), {seconds:.0f} s cada...\n")
+    best, best_rms = None, 0.0
+    for i, name, api, rate in chosen:
+        rec = MicRecorder(i)
+        try:
+            rec.start()
+            time.sleep(seconds)
+            audio = rec.stop()
+        except Exception as e:
+            log(f"  [{i:3d}] {name[:45]:45s}  não abriu ({str(e).splitlines()[0][:50]})")
+            continue
+        rms = float(np.sqrt(np.mean(np.square(audio)))) if len(audio) else 0.0
+        bar, db = _level_bar(rms)
+        log(f"  [{i:3d}] {name[:45]:45s}  {bar} {db:6.1f} dB")
+        if rms > best_rms:
+            best, best_rms = i, rms
+    if best is None or best_rms < 0.004:
+        log("\nNenhum microfone captou voz. Confira se o fone está ligado e se o Windows deu acesso ao microfone.")
+        return None
+    name = next(d[1] for d in chosen if d[0] == best)
+    default = _default_input()
+    tip = "(já é o padrão, não precisa de --mic)" if best == default else f"use: --mic {best}"
+    log(f"\nO que mais captou a sua voz: [{best}] {name}  {tip}")
+    return best

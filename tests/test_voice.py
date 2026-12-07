@@ -164,11 +164,11 @@ def make_voice(audio, text="abrir o navegador", load_delay=0.0, **cfg):
     typed, done, typer = typer_and_log()
     model = FakeModel(text)
 
-    def factory(name):
+    def factory(name, device):
         time.sleep(load_delay)
-        return model, "CPU"
+        return model
     v = VoiceTyper(VoiceConfig(quality="rapido", **cfg), recorder=FakeRecorder(audio),
-                   model_factory=factory, typer=typer, log=lambda m: None)
+                   model_factory=factory, typer=typer, log=lambda m: None, gpu=False)
     return v, model, typed, done
 
 
@@ -221,4 +221,148 @@ def test_quality_presets():
     assert QUALITIES["rapido"][0] == "base"
     assert QUALITIES["intermediario"][0] == "small"
     assert QUALITIES["bom"][0] == "large-v3-turbo"
-    assert resolve_quality("auto") in ("bom", "intermediario")
+    assert resolve_quality("auto", gpu=True) == "bom"
+    assert resolve_quality("auto", gpu=False) == "intermediario"
+
+
+# ------------------------------------------------- placa de vídeo sem CUDA
+class GpuBrokenModel(FakeModel):
+    """Como no relato: carrega na placa, mas ao transcrever falta a cublas64_12.dll."""
+
+    def transcribe(self, audio, **kw):
+        raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+
+
+def _voice_with(factory, quality="auto"):
+    from voice import VoiceConfig, VoiceTyper
+    typed, done, typer = typer_and_log()
+    logs = []
+    v = VoiceTyper(VoiceConfig(quality=quality), recorder=FakeRecorder(speech()), model_factory=factory,
+                   typer=typer, log=logs.append, gpu=True)
+    v._model_ready.wait(3)
+    return v, typed, done, logs
+
+
+def test_gpu_without_cuda_libs_falls_back_to_cpu_at_load():
+    loads = []
+
+    def factory(name, device):
+        loads.append((name, device))
+        if device == "cuda":  # o teste de transcrição na placa falha ao carregar
+            raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+        return FakeModel("ok na cpu")
+    v, typed, done, logs = _voice_with(factory)
+    assert loads == [("large-v3-turbo", "cuda"), ("small", "cpu")]   # auto: CPU usa o intermediario
+    assert v.where == "CPU" and v.quality == "intermediario"
+    assert any("nvidia-cublas-cu12" in m for m in logs)              # ensina a ligar a placa
+    v.start()
+    v.stop()
+    assert done.wait(2) and typed == ["ok na cpu "]
+    v.close()
+
+
+def test_gpu_failing_mid_use_reloads_on_cpu_and_keeps_the_text():
+    loads = []
+
+    def factory(name, device):
+        loads.append((name, device))
+        return GpuBrokenModel("x") if device == "cuda" else FakeModel("texto salvo")
+    v, typed, done, logs = _voice_with(factory, quality="bom")
+    assert v.where == "placa de video"
+    v.start()
+    v.stop()
+    assert done.wait(3)
+    assert typed == ["texto salvo "]                                  # não perdeu o que foi falado
+    assert loads[-1] == ("large-v3-turbo", "cpu") and v.where == "CPU"
+    v.close()
+
+
+def test_one_transcription_error_does_not_kill_dictation():
+    calls = []
+
+    class Flaky(FakeModel):
+        def transcribe(self, audio, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("erro qualquer")
+            return super().transcribe(audio, **kw)
+    from voice import VoiceConfig, VoiceTyper
+    typed, done, typer = typer_and_log()
+    v = VoiceTyper(VoiceConfig(quality="rapido"), recorder=FakeRecorder(speech()),
+                   model_factory=lambda n, d: Flaky("segunda vez"), typer=typer, log=lambda m: None, gpu=False)
+    v._model_ready.wait(2)
+    v.start()
+    v.stop()
+    time.sleep(0.3)
+    assert typed == [] and v.state == "erro"
+    v.start()                                                         # antes: recusava para sempre
+    assert v.state == "gravando"
+    v.stop()
+    assert done.wait(2) and typed == ["segunda vez "]
+    v.close()
+
+
+# ------------------------------------------------------- escolher o microfone
+# Lista real enviada pelo usuário (índice, nome, sistema de áudio, taxa).
+USER_MICS = [
+    (0, "Mapeador de som da Microsoft - Input", "MME", 44100),
+    (1, "Microfone (HyperX Cloud III S W", "MME", 44100),
+    (2, "Microfone (fifine Microphone)", "MME", 44100),
+    (7, "Driver de captura de som primário", "Windows DirectSound", 44100),
+    (8, "Microfone (HyperX Cloud III S Wireless)", "Windows DirectSound", 44100),
+    (9, "Microfone (fifine Microphone)", "Windows DirectSound", 44100),
+    (17, "Microfone (HyperX Cloud III S Wireless)", "Windows WASAPI", 48000),
+    (18, "Microfone (fifine Microphone)", "Windows WASAPI", 48000),
+    (28, "Microfone (SPCA2650 PC Camera)", "Windows WASAPI", 44100),
+    (30, "Headset (@System32\\drivers\\bthhfenum.sys,#2;%1 Hands-Free%0 ;(AirPods Pro))", "Windows WDM-KS", 8000),
+]
+
+
+def _fake_mics(monkeypatch, talking_into):
+    import voice
+    monkeypatch.setattr(voice, "_input_devices", lambda: USER_MICS)
+    monkeypatch.setattr(voice, "_default_input", lambda: 1)
+    opened = []
+
+    class Rec:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def start(self):
+            opened.append(self.idx)
+
+        def stop(self):
+            loud = self.idx in talking_into
+            return (speech(0.2) * (3 if loud else 0.001)).astype(np.float32)
+    monkeypatch.setattr(voice, "MicRecorder", Rec)
+    monkeypatch.setattr(voice.time, "sleep", lambda s: None)
+    return opened
+
+
+def test_test_mic_finds_the_headset_and_skips_duplicates(monkeypatch):
+    import voice
+    opened = _fake_mics(monkeypatch, talking_into={1, 8, 17})
+    logs = []
+    best = voice.test_microphones(log=logs.append)
+    assert best == 1                                   # o HyperX (que já é o padrão)
+    assert any("já é o padrão" in m for m in logs)
+    # cada aparelho físico testado uma vez só; "Mapeador"/"Driver de captura" (apelidos) pulados
+    assert 0 not in opened and 7 not in opened
+    assert opened.count(8) + opened.count(17) + opened.count(1) == 1
+
+
+def test_test_mic_suggests_flag_when_best_is_not_default(monkeypatch):
+    import voice
+    _fake_mics(monkeypatch, talking_into={2, 9, 18})   # falando no fifine
+    logs = []
+    assert voice.test_microphones(log=logs.append) == 2
+    assert any("--mic 2" in m for m in logs)
+
+
+def test_list_mics_marks_default_and_phone_quality(monkeypatch):
+    import voice
+    monkeypatch.setattr(voice, "_input_devices", lambda: USER_MICS)
+    monkeypatch.setattr(voice, "_default_input", lambda: 1)
+    text = voice.list_microphones()
+    assert "*   1  Microfone (HyperX Cloud III S W  [MME, 44100 Hz]" in text
+    assert "qualidade de telefone" in text and "AirPods" in text

@@ -604,6 +604,8 @@ def parse_args(argv=None):
     p.add_argument("--language", default="pt", help="idioma do ditado (pt, en, es...; auto = detectar)")
     p.add_argument("--mic", default=None, help="microfone (número ou parte do nome; veja --list-mics)")
     p.add_argument("--list-mics", action="store_true", help="lista os microfones e sai")
+    p.add_argument("--test-mic", action="store_true",
+                   help="grava 2 s de cada microfone enquanto você fala e diz qual captou a sua voz")
     p.add_argument("--voice-hotkey", default="<ctrl>+<alt>+v",
                    help="atalho global que liga/desliga a gravação ('' desativa)")
     p.add_argument("--center", choices=["primary", "desktop"], default="primary",
@@ -630,7 +632,12 @@ def main(argv=None):
     args = parse_args(argv)
     if args.list_mics:
         from voice import list_microphones
-        print("Microfones (* = padrão):\n" + list_microphones())
+        print(list_microphones())
+        return
+    if args.test_mic:
+        from voice import test_microphones
+        mic = int(args.mic) if args.mic is not None and args.mic.isdigit() else args.mic
+        test_microphones(mic)
         return
     from PySide6.QtWidgets import QApplication  # cria a interface primeiro: ela ajusta o DPI do processo
     from ui import CursorState, run_gui
