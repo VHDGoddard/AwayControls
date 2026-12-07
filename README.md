@@ -19,7 +19,23 @@ Funciona com vários monitores e tem um cursor próprio, em círculo e animado.
 > **Primeira vez? Calibre!** `python hand_mouse.py --calibrate` (ver abaixo). Leva ~1 minuto e
 > deixa o reconhecimento muito melhor, porque aprende com a **sua** mão e a **sua** câmera.
 
-## Instalação
+## Executável para Windows (sem instalar Python)
+
+1. No GitHub, abra a aba **Actions**, clique na execução mais recente de **"Executável Windows"** e
+   baixe **AwayControls-windows** no fim da página (ou pegue o zip em **Releases**, se houver).
+2. Extraia a pasta em qualquer lugar (ex.: `C:\AwayControls`) e rode **`AwayControls.exe`**.
+3. Tudo o que é seu fica **ao lado do .exe**: `calibration.json`, `config.json` e o estado da câmera.
+   Ao atualizar, copie esses arquivos para a pasta nova.
+
+As opções são as mesmas da linha de comando (`AwayControls.exe --calibrate`, `--test-mic`...).
+`AwayControls.exe --self-test` confere se tudo carrega (modelos, interface, voz) sem precisar de câmera.
+O executável usa a CPU para a voz; para usar a placa NVIDIA no ditado, rode pela instalação com
+Python (abaixo).
+
+Para gerar o executável você mesmo: `pip install -r requirements.txt pyinstaller` e
+`python build_exe.py` (sai em `dist/`).
+
+## Instalação (com Python)
 
 Use **Python 3.11 ou 3.12** (as versões com mais suporte do MediaPipe).
 
@@ -305,6 +321,8 @@ quando o polegar apenas passa na frente do dedo.
 - `voice.py`: ditado por voz (Whisper local via faster-whisper)
 - `lowlight.py`: modo pouca luz (tira o ruído e clareia a imagem)
 - `camera.py`: perfil da webcam só enquanto o app roda (aplica ao abrir, restaura ao sair)
+- `paths.py`: onde o app guarda os arquivos (pasta do código ou do .exe)
+- `build_exe.py`: gera o executável (PyInstaller); `.github/workflows/build-windows.yml` gera o do Windows no GitHub
 - `controller.py`: máquina de estados, suavização e cliques
 - `smoothing.py`: cursor suave (desliza entre os quadros da câmera)
 - `tests/`: testes que rodam sem câmera (`pip install pytest && python -m pytest tests`)

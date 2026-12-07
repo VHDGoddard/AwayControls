@@ -1,5 +1,5 @@
 mediapipe>=0.10.14
-opencv-python>=4.8
+opencv-contrib-python>=4.8  # o mesmo que o mediapipe usa (dois pacotes OpenCV brigam pela pasta cv2)
 numpy>=1.24
 pynput>=1.7.6
 screeninfo>=0.8.1

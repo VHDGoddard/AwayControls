@@ -23,8 +23,9 @@ from dataclasses import dataclass
 
 import cv2
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-RESTORE_PATH = os.path.join(HERE, "camera_restore.json")
+from paths import app_path
+
+RESTORE_PATH = app_path("camera_restore.json")
 
 # nome -> propriedade do OpenCV (lidas e gravadas como número)
 PROPS = {"backlight": cv2.CAP_PROP_BACKLIGHT, "gain": cv2.CAP_PROP_GAIN, "exposure": cv2.CAP_PROP_EXPOSURE}

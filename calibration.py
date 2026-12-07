@@ -13,10 +13,11 @@ import json
 import os
 import time
 
+from paths import app_path
 from gestures import FEATURE_NAMES, PINCH_LEFT, PINCH_RIGHT, READY, CalibratedClassifier, HandFeatures
 from intent import CONTROL, INTENT_FEATURE_NAMES, REST, IntentClassifier
 
-CALIBRATION_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibration.json")
+CALIBRATION_PATH = app_path("calibration.json")
 
 # (rótulo, nome, instrução, tipo, segundos) -- sem acentos: a fonte do OpenCV não desenha
 GESTURE_STEPS = [

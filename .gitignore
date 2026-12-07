@@ -13,3 +13,7 @@ calibration.json
 # configurações pessoais e estado da câmera
 config.json
 camera_restore.json
+
+# saída do build do executável (python build_exe.py)
+build/
+dist/

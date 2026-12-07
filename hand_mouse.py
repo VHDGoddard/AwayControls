@@ -40,10 +40,11 @@ from calibration import (CALIBRATION_PATH, GESTURE_STEPS, INTENT_STEPS, STEPS, C
 from controller import ACTIVE, Controller, ControllerConfig, Rect
 from gestures import (FIST, LENS, PHONE, PINCH_LEFT, PINCH_RIGHT, READY, CalibratedClassifier, GestureClassifier, GestureConfig,
                       compute_features)
+from paths import APP_DIR, app_path, bundled
 from smoothing import SmoothCursor
 from intent import SIDE_NAMES, IntentClassifier, IntentConfig, IntentGate, intent_features
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = APP_DIR  # ao lado do .exe quando empacotado (ver paths.py)
 MODELS = {
     "hand": ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
              "hand_landmarker/float16/latest/hand_landmarker.task",
@@ -234,6 +235,8 @@ class DryRunMouse:
 # ----------------------------------------------------------------- mediapipe
 def ensure_model(kind: str) -> str:
     url, path, desc = MODELS[kind]
+    if not os.path.exists(path) and bundled(os.path.basename(path)):
+        return bundled(os.path.basename(path))  # embutido no AwayControls.exe
     if not os.path.exists(path):
         print(f"Baixando modelo de {desc} para {path} ...")
         try:
@@ -600,6 +603,8 @@ def parse_args(argv=None):
     p.add_argument("--backlight", type=float, default=None,
                    help="compensação de luz de fundo da webcam (0 = desligada). Só enquanto o app roda")
     p.add_argument("--gain", type=float, default=None, help="ganho da webcam. Só enquanto o app roda")
+    p.add_argument("--self-test", action="store_true",
+                   help="testa se tudo carrega (modelos, interface, voz) sem câmera, e sai")
     p.add_argument("--restore-camera", action="store_true",
                    help="devolve a configuração original da webcam (se o app foi fechado à força) e sai")
     p.add_argument("--no-restore-auto-exposure", dest="camera_restore_auto", action="store_false",
@@ -668,7 +673,73 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
-CONFIG_PATH = os.path.join(HERE, "config.json")
+CONFIG_PATH = app_path("config.json")
+
+
+def self_test(args) -> int:
+    """Carrega tudo o que o app usa, sem câmera nem mouse. Serve para conferir o
+    executável (no GitHub Actions e no PC de quem baixou). Retorna 0 se ok."""
+    ok = True
+
+    def step(name, fn):
+        nonlocal ok
+        t0 = time.monotonic()
+        try:
+            info = fn()
+            print(f"  ok    {name} ({time.monotonic() - t0:.1f} s){': ' + str(info) if info else ''}")
+        except Exception as e:
+            ok = False
+            print(f"  FALHA {name}: {type(e).__name__}: {e}")
+
+    print(f"AwayControls self-test (pasta do app: {APP_DIR})")
+    blank = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.zeros((480, 640, 3), np.uint8))
+
+    def hand():
+        opts = vision.HandLandmarkerOptions(base_options=BaseOptions(model_asset_path=ensure_model("hand")),
+                                            running_mode=vision.RunningMode.IMAGE)
+        with vision.HandLandmarker.create_from_options(opts) as lm:
+            return f"{len(lm.detect(blank).hand_landmarks)} mãos numa imagem vazia"
+
+    def pose():
+        opts = vision.PoseLandmarkerOptions(base_options=BaseOptions(model_asset_path=ensure_model("pose")),
+                                            running_mode=vision.RunningMode.IMAGE)
+        with vision.PoseLandmarker.create_from_options(opts) as lm:
+            lm.detect(blank)
+
+    def interface():
+        from PySide6.QtWidgets import QApplication
+        import ui
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        ws = [ui.CursorOverlay(lambda: ui.CursorState(active=True), lambda: (100, 100), shell_probe=lambda: False),
+              ui.LensWindow(lambda: ui.CursorState(lens=True), lambda: (100, 100), grab=lambda r: None)]
+        for w in ws:
+            w.tick()
+            w.close()
+        app.processEvents()
+        return f"Qt {app.platformName()}"
+
+    def light():
+        from lowlight import LowLightEnhancer
+        LowLightEnhancer().process(np.full((480, 640, 3), 20, np.uint8))
+
+    def voice():
+        import sounddevice as sd
+        from voice import load_whisper
+        mics = sum(1 for d in sd.query_devices() if d["max_input_channels"] > 0)
+        if args.voice == "off":
+            return f"{mics} microfone(s); modelo não testado (--voice off)"
+        model = load_whisper("base", "cpu")  # o menor, só para conferir que o Whisper roda
+        segments, _ = model.transcribe(np.zeros(16000, np.float32), language="pt")
+        list(segments)
+        return f"{mics} microfone(s); Whisper rodou"
+
+    step("modelo da mão", hand)
+    step("modelo do corpo", pose)
+    step("interface (Qt)", interface)
+    step("modo pouca luz", light)
+    step("voz (microfone e Whisper)", voice)
+    print("TUDO OK" if ok else "ALGO FALHOU (veja acima)")
+    return 0 if ok else 1
 
 
 def load_config(path: str = CONFIG_PATH) -> dict:
@@ -685,8 +756,21 @@ def load_config(path: str = CONFIG_PATH) -> dict:
         return {}
 
 
+def _safe_console() -> None:
+    """No Windows, um terminal sem UTF-8 (ou a saída redirecionada) não consegue mostrar
+    emojis/acentos e o print derrubaria o app. Troca o que não der para mostrar."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def main(argv=None):
+    _safe_console()
     args = parse_args(argv)
+    if args.self_test:
+        sys.exit(self_test(args))
     if args.restore_camera:
         from camera import restore_pending
         restore_pending(lambda idx: open_camera(idx, args.width, args.height))
