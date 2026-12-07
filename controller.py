@@ -68,7 +68,11 @@ class ControllerConfig:
     click_freeze: float = 0.25    # s com o cursor travado depois de apertar
     release_freeze: float = 0.15  # s com o cursor travado depois de soltar
     drag_threshold: float = 12.0  # px: com o botão apertado, mover mais que isso = arrastando
-    click_rewind: float = 0.15    # clica onde o cursor estava X s antes da pinça
+    # Ao fechar a pinça a palma escorrega um pouco; com a mão PARADA mirando, o clique
+    # sai onde o cursor estava X s antes. Se o cursor andou mais que `click_rewind_max`
+    # (px da câmera) nesse tempo, você estava MOVENDO a mão: o clique sai na posição atual.
+    click_rewind: float = 0.10
+    click_rewind_max: float = 4.0
     # A pinça precisa durar isso antes de virar clique. Ao fechar a mão para
     # rolar, o polegar passa pelo indicador; se virar punho nesse meio-tempo,
     # o clique é cancelado. Um toque mais rápido que isso ainda conta como clique.
@@ -303,12 +307,12 @@ class Controller:
             if want:
                 # Ao fechar a pinça a mão se mexe um pouco; o clique sai onde o
                 # cursor estava um instante antes. Até confirmar, o cursor fica parado.
-                self.pending = (want, t, self._position_at(t - cfg.click_rewind))
+                self.pending = (want, t, self._click_pos(t))
                 self.freeze_until = t + cfg.press_confirm + cfg.click_freeze
                 self.tracking = False
                 if cfg.press_confirm <= 0:
                     self.pending = None
-                    self._press(t, want, self._position_at(t - cfg.click_rewind))
+                    self._press(t, want, self._click_pos(t))
 
         engaged = pose in (READY, PINCH_LEFT, PINCH_RIGHT)
         if engaged:
@@ -329,6 +333,14 @@ class Controller:
         if t < self.freeze_until or palm is None:
             return
         self._move(t, palm)
+
+    def _click_pos(self, t: float) -> tuple[int, int]:
+        """Onde o clique deve sair: no ponto mirado (descontando o escorregão da
+        pinça) se a mão estava parada; na posição atual se ela estava se movendo."""
+        back = self._position_at(t - self.cfg.click_rewind)
+        if math.dist(back, self.cursor) <= self.cfg.click_rewind_max * self.gain:
+            return back
+        return self.cursor
 
     def _press(self, t: float, button: str, pos: tuple[int, int]) -> None:
         self._set_cursor(t, pos)

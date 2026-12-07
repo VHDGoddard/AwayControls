@@ -180,7 +180,9 @@ cursor de uma ponta à outra da área de trabalho. O cursor segue o **centro da 
 dedos), então fechar a pinça quase não mexe nele. Além disso:
 
 - **Suavização One Euro**: tira a tremedeira quando a mão está parada sem deixar o cursor lento quando ela se move rápido.
-- **Clique sem tremer**: ao detectar a pinça, o cursor volta para onde estava ~0,15 s antes e clica lá. Depois fica travado por 0,25 s, e só então você consegue arrastar.
+- **Clique no lugar certo**: com a mão parada mirando, o clique desconta o pequeno escorregão da
+  pinça e sai onde você mirou. Com a mão em movimento, ele sai na posição atual do cursor. Depois
+  do clique, o cursor fica travado por 0,25 s, e só então você consegue arrastar.
 - **Bordas**: se você passar da borda da tela, a referência acompanha, então voltar a mão já traz o cursor de volta.
 
 ## Calibrando

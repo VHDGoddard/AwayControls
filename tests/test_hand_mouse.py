@@ -300,12 +300,12 @@ def test_click_rewinds_and_freezes():
     t = run(ctrl, 0, 0.6, READY, (320, 240))
     t = run(ctrl, t, t + 0.5, READY, (300, 240))
     settled = m.pos
-    # ao fechar a pinça a palma escorrega 15 px em 0,1 s, mas o clique sai no ponto anterior
-    t = run(ctrl, t, t + 0.1, READY, lambda tt: (300, 240 + (tt - t) * 150))
-    t = run(ctrl, t, t + 0.1, PINCH_LEFT, (300, 260))
+    # ao fechar a pinça a palma escorrega ~3 px em 0,1 s, mas o clique sai no ponto anterior
+    t = run(ctrl, t, t + 0.1, READY, lambda tt: (300, 240 + (tt - t) * 30))
+    t = run(ctrl, t, t + 0.1, PINCH_LEFT, (300, 243))
     t = run(ctrl, t, t + 0.1, READY, (300, 240))
     assert m.events[0][:2] == ("press", "left")
-    assert abs(m.events[0][2][1] - settled[1]) < 40
+    assert abs(m.events[0][2][1] - settled[1]) < 15
     assert m.events[1][:2] == ("release", "left")
 
 
