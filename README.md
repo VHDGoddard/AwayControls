@@ -197,6 +197,13 @@ cursor) e volta sozinha ao desativar ou fechar o app. Se o app for fechado à fo
 Tarefas) com o modo ativo, a setinha pode continuar invisível: abra o app de novo e feche
 normalmente, que ela volta. Para nunca esconder, use `--keep-system-cursor`.
 
+**Gravações e lives (OBS, Discord, Teams...):** o cursor-círculo **aparece** em gravações e
+transmissões, com animações e ícones. A **lente não aparece** para quem assiste: ela se mostra copiando
+a tela e precisa ficar fora das capturas, senão "filmaria" a si mesma. Com a lente ligada, o círculo
+também sai da captura (senão apareceria ampliado dentro da lente) e a **setinha do Windows volta**,
+para quem assiste continuar vendo um cursor. `--hide-cursor-from-capture` tira o círculo das gravações
+de vez.
+
 **Barra de tarefas e Menu Iniciar:** a barra de tarefas também é "sempre no topo" e, quando usada,
 passa na frente de tudo. Por isso o app devolve o topo ao cursor-círculo e à lupa várias vezes por
 segundo. O Menu Iniciar, a Pesquisa e os painéis rápidos ficam numa camada do Windows onde nenhum app

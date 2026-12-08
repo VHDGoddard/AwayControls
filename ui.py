@@ -101,11 +101,12 @@ class SystemCursorHider:
             self.hidden = False
 
 
-def exclude_from_capture(widget: QWidget) -> bool:
-    """Tira a janela das capturas de tela (senão a lupa "filma" a si mesma).
+def exclude_from_capture(widget: QWidget, exclude: bool = True) -> bool:
+    """Tira (ou devolve) a janela das capturas de tela: prints, gravações, OBS, Discord...
 
-    Windows 10 2004+: SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE).
-    macOS: NSWindow.sharingType = none. Outros sistemas: não suportado.
+    A lente PRECISA ficar fora (ela se mostra copiando a tela; sem isso "filmaria" a
+    si mesma). Windows 10 2004+: SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE / WDA_NONE).
+    macOS: NSWindow.sharingType = none / readOnly. Outros sistemas: não suportado.
     """
     try:
         if sys.platform == "win32":
@@ -113,14 +114,14 @@ def exclude_from_capture(widget: QWidget) -> bool:
             from ctypes import wintypes
             fn = ctypes.windll.user32.SetWindowDisplayAffinity
             fn.argtypes = [wintypes.HWND, wintypes.DWORD]
-            return bool(fn(int(widget.winId()), 0x11))
+            return bool(fn(int(widget.winId()), 0x11 if exclude else 0x0))
         if sys.platform == "darwin":
             import objc
             view = objc.objc_object(c_void_p=int(widget.winId()))
-            view.window().setSharingType_(0)  # NSWindowSharingNone
+            view.window().setSharingType_(0 if exclude else 1)  # NSWindowSharingNone / ReadOnly
             return True
     except Exception as e:
-        print(f"[aviso] não consegui tirar a janela das capturas de tela ({e})")
+        print(f"[aviso] não consegui mudar a janela nas capturas de tela ({e})")
     return False
 
 
@@ -212,7 +213,8 @@ class CursorOverlay(QWidget):
     SHELL_CHECK_EVERY = 0.1  # s
 
     def __init__(self, get_state: Callable[[], CursorState], get_pos: Callable[[], tuple] | None = None,
-                 hider: SystemCursorHider | None = None, shell_probe: Callable[[], bool] | None = None):
+                 hider: SystemCursorHider | None = None, shell_probe: Callable[[], bool] | None = None,
+                 capture_visible: bool = True):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
                          | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -233,7 +235,13 @@ class CursorOverlay(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(15)
-        self._excluded = False
+        # Aparecer em gravações/lives (OBS, Discord...). Com a lente ligada o círculo sai
+        # da captura (senão apareceria ampliado DENTRO da lente) e a setinha do sistema
+        # volta, para quem assiste não ficar sem cursor; ela não aparece na lente, porque
+        # a cópia da tela que a lente usa não inclui o cursor do sistema.
+        self.capture_visible = capture_visible
+        self._excluded: bool | None = None  # estado atual na captura (None = ainda não aplicado)
+        self._lens_on = False
         self.shell_probe = shell_probe if shell_probe is not None else shell_window_under_cursor
         self.over_shell = False
         self._shell_checked = 0.0
@@ -261,14 +269,19 @@ class CursorOverlay(QWidget):
             raise_to_top(self.topmost_group)
         if not self.hider or not self.hider.enabled:
             return
-        if self.over_shell:
+        if self.over_shell or (self._lens_on and self.capture_visible):
             self.hider.restore()
         else:
             self.hider.hide()
 
+    def _sync_capture(self) -> None:
+        want = (not self.capture_visible) or self._lens_on
+        if want != self._excluded:
+            exclude_from_capture(self, want)
+            self._excluded = want
+
     def showEvent(self, event) -> None:
-        if not self._excluded:  # o cursor não deve aparecer ampliado dentro da lupa
-            self._excluded = exclude_from_capture(self)
+        self._sync_capture()
         super().showEvent(event)
 
     # -------------------------------------------------------------- estado
@@ -285,6 +298,11 @@ class CursorOverlay(QWidget):
         st = self.get_state()
         visible = st.active or st.voice is not None  # ditando: mostra o cursor mesmo com o modo mão parado
         self.voice_state = st.voice
+        if st.lens != self._lens_on:
+            self._lens_on = st.lens
+            if self.shown:
+                self._sync_capture()
+                self._sync_system_cursor(now, force=True)
 
         if visible and (not self.shown or self.vanish_t is not None):
             if not self.shown:
@@ -725,11 +743,11 @@ class PreviewWindow(QWidget):
 def run_gui(app: QApplication, tracker, preview: bool, overlay: bool,
             get_state: Callable[[], CursorState], get_pos: Callable[[], tuple] | None,
             hide_system_cursor: bool, lens_radius: int = 200, lens_zoom: float = 2.5,
-            keep_on_top: bool = True) -> None:
+            keep_on_top: bool = True, cursor_in_capture: bool = True) -> None:
     """Roda o loop da interface na thread principal até o app fechar."""
     hider = SystemCursorHider(hide_system_cursor and overlay)
     windows = []
-    cursor = CursorOverlay(get_state, get_pos, hider) if overlay else None
+    cursor = CursorOverlay(get_state, get_pos, hider, capture_visible=cursor_in_capture) if overlay else None
     windows.append(LensWindow(get_state, get_pos, lens_radius, lens_zoom,
                               on_open=(lambda: cursor.raise_() if cursor.isVisible() else None) if cursor else None))
     if cursor:

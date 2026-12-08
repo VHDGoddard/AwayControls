@@ -635,6 +635,8 @@ def parse_args(argv=None):
                    help="desliza o cursor entre os quadros da câmera (menos 'degraus', até 50 ms de atraso)")
     p.add_argument("--cursor-hz", type=float, default=240.0,
                    help="quantas vezes por segundo o cursor é atualizado ao deslizar (padrão 240)")
+    p.add_argument("--hide-cursor-from-capture", action="store_true",
+                   help="o cursor-círculo não aparece em gravações/lives (OBS, Discord...); padrão: aparece")
     p.add_argument("--no-topmost", action="store_true",
                    help="não devolve o círculo/lupa para cima da barra de tarefas (para comparar desempenho)")
     p.add_argument("--voice", choices=["auto", "rapido", "intermediario", "bom", "off"], default="auto",
@@ -914,7 +916,8 @@ def main(argv=None):
                     # posição real: o Qt pergunta ao sistema; no dry-run o mouse não se mexe
                     get_pos=mouse.position if args.dry_run else None,
                     hide_system_cursor=not args.keep_system_cursor and not args.dry_run,
-                    lens_radius=args.lens_radius, lens_zoom=args.zoom, keep_on_top=not args.no_topmost)
+                    lens_radius=args.lens_radius, lens_zoom=args.zoom, keep_on_top=not args.no_topmost,
+                    cursor_in_capture=not args.hide_cursor_from_capture)
         except KeyboardInterrupt:
             pass
         finally:

@@ -100,3 +100,56 @@ def test_raises_to_top_only_near_taskbar(app, monkeypatch):
     ov.tick()
     assert raised
     ov.close()
+
+
+# ------------------------------------------------ gravações e lives (OBS, Discord)
+class _Hider:
+    enabled = True
+
+    def __init__(self):
+        self.hidden = False
+
+    def hide(self):
+        self.hidden = True
+
+    def restore(self, force=False):
+        self.hidden = False
+
+
+def _capture_overlay(monkeypatch, **kw):
+    calls = []
+    monkeypatch.setattr(ui, "exclude_from_capture", lambda w, exclude=True: calls.append(exclude) or True)
+    state = ui.CursorState(active=True)
+    hider = _Hider()
+    ov = ui.CursorOverlay(lambda: state, lambda: (300, 300), hider, shell_probe=lambda: False, **kw)
+    ov.timer.stop()
+    return ov, state, hider, calls
+
+
+def test_cursor_shows_in_recordings_and_steps_aside_for_the_lens(app, monkeypatch):
+    ov, state, hider, calls = _capture_overlay(monkeypatch)
+    ov.tick()
+    assert calls == [False]                 # aparece em gravações/lives
+    assert hider.hidden                     # e a setinha do Windows fica escondida (o círculo é o cursor)
+    state.lens = True
+    ov.tick()
+    assert calls[-1] is True                # lente ligada: sai da captura (não aparece ampliado na lente)
+    assert not hider.hidden                 # e a setinha volta, para quem assiste ter um cursor
+    state.lens = False
+    ov.tick()
+    assert calls[-1] is False and hider.hidden
+    n = len(calls)
+    for _ in range(5):                      # sem mudança: não fica chamando o Windows à toa
+        ov.tick()
+    assert len(calls) == n
+    ov.close()
+
+
+def test_option_to_hide_cursor_from_recordings(app, monkeypatch):
+    ov, state, hider, calls = _capture_overlay(monkeypatch, capture_visible=False)
+    ov.tick()
+    assert calls == [True]
+    state.lens = True
+    ov.tick()
+    assert hider.hidden                     # oculto das gravações de qualquer jeito: setinha não precisa voltar
+    ov.close()
